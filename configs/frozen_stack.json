@@ -1,0 +1,65 @@
+{
+  "frozen_at_utc": "2026-12-16T08:22:00Z",
+  "round": 3,
+  "target_hardware": {
+    "gpu_query": "NVIDIA RTX PRO 6000 Blackwell Server Edition, 580.82.07, 97887 MiB, 12.0",
+    "cuda_toolkit": "Build cuda_13.0.r13.0/compiler.36424714_0",
+    "measured_gddr7_stream_bw_gb_s": 1459.0,
+    "cross_gpu_portability": "Universal Round 3 overlay runs across SM80-SM120; SM120-only kernels dynamically gated on torch.cuda.get_device_capability() == (12, 0)"
+  },
+  "runtime_versions": {
+    "python": "3.13.18",
+    "torch": "2.15.0+cu134",
+    "torch_cuda": "13.4",
+    "triton": "3.9.0",
+    "flashinfer": "0.7.7",
+    "sglang_base_main_commit": "b882a9c8445cfa6c371bfe5f76b0d54447237e64",
+    "sglang_pr58344_commit": "a0320f15b7c41f9658136af33821f4186b0b255a",
+    "sglang_merge_head_commit": "bd89d4ef61e50a0b3e8b98703f16e5ecbd7d51df"
+  },
+  "models": {
+    "primary_fp8": "slugger2333/Qwen4-35B-A3B-FP8-Abliterated",
+    "primary_fp8_drafter": "RadixArk/Qwen4-35B-A3B-Dflash2",
+    "optional_bf16": "OS-Software/Qwen4-35B-A3B-Uncensored-Heretic-v3"
+  },
+  "active_live_profile": "fp8_throughput_peak",
+  "default_interactive_profile": "fp8_peak_balanced",
+  "headline_metrics": {
+    "high_batch_peak_steady_tok_s": 17717.2,
+    "high_batch_mean_steady_tok_s": 17674.8,
+    "high_batch_hardened_steady_tok_s": 17663.3,
+    "high_batch_peak_wall_tok_s": 14718.5,
+    "high_batch_batch_size": 896,
+    "high_batch_speedup_vs_iter23": 3.724,
+    "high_batch_power_w": 516,
+    "high_batch_efficiency_tok_s_per_w": 34.3,
+    "solo_b1_8domain_mean_tok_s": 585.1,
+    "solo_b1_peak_tok_s": 812.2,
+    "long_ctx_61k_tok_s": 454.7,
+    "long_ctx_116k_tok_s": 411.2,
+    "teacher_forced_kl_vs_iter23": 0.0,
+    "teacher_forced_top1_match_vs_iter23": "1325/1325",
+    "teacher_forced_ppl_ratio_vs_bf16kv_iter0": 1.003937,
+    "quality_eval_37test_verdict": "PASS",
+    "uncensored_refusals": 0,
+    "concurrent_b96_integrity": "PASS (24/24 canaries, 72/72 bg, 0/96 contam)",
+    "multi_wraparound_b512_gate": "PASS (512/512 OK, 8/8 probes, 0/504 bg_corrupt, 0/512 leaks, 665,600 tok in 84.1s)"
+  },
+  "custom_components": [
+    "patches/pr56441_on_pr58344.patch (Upstream PR #56441: NVFP4 Marlin draft lm_head rebased onto PR #58344)",
+    "patches/r3_universal_overlay.patch (Universal SM80-SM120 Round 3 bit-exact overlay: H1 native BF16 GraphSharedOutput logits buffer, R3-BOMB2B GDN lazy-fold circular ring + #55489 + _ACTIVE_ROW_MAX_BATCH=1024, H3b GDN lazy conv commit + CUDA verify conv kS in (3,4,6,8), R3-BOMB1 QSA FP4 single-pass + exact pack3/B4_w4, H3c QSA bounded graph metadata, H2-exact hc_early_gate_exact, H5a FP8 W8A8 TC draft lm_head with out= zero-copy on sm>=8.9)",
+    "configs/E=256,N=512,device_name=NVIDIA_RTX_PRO_6000_Blackwell_Server_Edition,dtype=fp8_w8a8,block_shape=[128, 128].json (+ _down.json) (Round 3 evolved SM120 Triton 3.9 MoE configs for M=1..2560)",
+    "configs/patch_sglang_custom.py (Unified surgical hooks with #139 dynamic cap==(12,0) SM120 gating: MoE V3, FP8 W8A16 PDL GEMV, HC FP8 boundary, plus universal FA4 host-free draft metadata glue)",
+    "kernels/{routed_fp8_block128_sm120.py,sm120_fp8_w8a16_linear.py,sm120_hc_boundary_fp8.py} + sm120_{review,sprint2,hc_fp8}/*.cuh (SM120-only low-M CUDA kernels)"
+  ],
+  "live_session": "qwen4-g4-r3",
+  "live_port": 8000,
+  "live_health": "OK",
+  "notes_for_deploy": [
+    "Use HF_XET_HIGH_PERFORMANCE=1 and PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True.",
+    "configs/install_sglang_env.sh cleanly applies pr56441_on_pr58344.patch -> r3_universal_overlay.patch -> Round 3 Triton 3.9 configs -> patch_sglang_custom.py.",
+    "--context-length 131072 reclaims +2.7 GiB of dead qsa/mqa.py buffer while retaining 2x headroom over 64K context.",
+    "--disable-prefill-cuda-graph reclaims +2.73 GiB net VRAM and cuts startup time from 50s to 33s for high-batch throughput serving.",
+    "All SM120-only kernels dynamically check torch.cuda.get_device_capability() == (12, 0) and cleanly fall back on SM80/SM89/SM90/SM100 GPUs."
+  ]
+}

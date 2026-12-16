@@ -1,0 +1,1166 @@
+From c33f477450319697743e1f74c05525387018cb73 Mon Sep 17 00:00:00 2001
+From: Blankhoney <52504143+blankhoney@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 08:28:34 +0000
+Subject: [PATCH] perf(gdn): add kS=3 verify conv and opt-in lazy conv-state
+ commit
+
+---
+ .../jit/csrc/mamba/gdn_verify_conv.cuh        |  72 +++-
+ .../linear/gdn_replayssm_spec_decode.py       |  54 +++
+ .../kernels/ops/mamba/gdn_verify_conv.py      |  17 +-
+ python/sglang/srt/environ.py                  |   3 +
+ .../attention/hybrid_linear_attn_backend.py   |  50 +++
+ .../layers/attention/linear/gdn_backend.py    |  74 +++-
+ .../sglang/srt/mem_cache/kv/state_storage.py  |  15 +
+ python/sglang/srt/mem_cache/memory_pool.py    | 100 ++++++
+ python/sglang/srt/speculative/spec_utils.py   |   7 +
+ .../ops/mamba/test_gdn_verify_conv_cuda.py    | 325 +++++++++++++++++-
+ .../test_gdn_prefill_backend_policy.py        |   4 +-
+ 11 files changed, 686 insertions(+), 35 deletions(-)
+
+diff --git a/python/sglang/kernels/jit/csrc/mamba/gdn_verify_conv.cuh b/python/sglang/kernels/jit/csrc/mamba/gdn_verify_conv.cuh
+index 26850a03..f8a501ea 100644
+--- a/python/sglang/kernels/jit/csrc/mamba/gdn_verify_conv.cuh
++++ b/python/sglang/kernels/jit/csrc/mamba/gdn_verify_conv.cuh
+@@ -1,5 +1,5 @@
+ /// \file gdn_verify_conv.cuh
+-/// \brief GDN target verify: width-4 causal conv + SiLU over each request's kS (4 or 8) draft
++/// \brief GDN target verify: width-4 causal conv + SiLU over each request's kS (3, 4, or 8) draft
+ ///        tokens, deduplicated conv window and all-accepted state (bit-identical to Triton).
+ 
+ #include <sgl_kernel/tensor.h>
+@@ -26,6 +26,7 @@ struct Params {
+   uint32_t* out;          // bf16 pairs [rows * kS, dim / 2]
+   const void* state_idx;  // [rows]
+   const void* win_idx;    // [rows]
++  const int32_t* pending_step;
+   int64_t s_x, s_out, s_state, s_win;
+   int32_t pairs, pad_slot;
+   bool si64, wi64;
+@@ -51,6 +52,10 @@ SGL_DEVICE uint32_t pack(const uint32_t a, const uint32_t b) {
+   return a | (b << 16);
+ }
+ 
++SGL_DEVICE uint32_t half_at(const uint32_t* words, const int idx) {
++  return (words[idx >> 1] >> ((idx & 1) << 4)) & 0xffffu;
++}
++
+ SGL_DEVICE float tap(const float x, const float w) {
+   return lo(to_bf(x * w));
+ }
+@@ -61,7 +66,7 @@ SGL_DEVICE uint32_t silu(const float acc) {
+ 
+ template <bool kUsePDL, int kS>
+ __global__ void __launch_bounds__(kThreads) conv_kernel(const __grid_constant__ Params p) {
+-  static_assert(kS == 4 || kS == 8, "kS must be 4 or 8");
++  static_assert(kS == 3 || kS == 4 || kS == 8, "kS must be 3, 4, or 8");
+   const int c = blockIdx.x * kThreads + threadIdx.x;
+   const int64_t n = blockIdx.y;
+   if (c >= p.pairs) return;
+@@ -76,9 +81,27 @@ __global__ void __launch_bounds__(kThreads) conv_kernel(const __grid_constant__
+   const int64_t wrow = load_index(p.win_idx, n, p.wi64);
+   uint32_t* const st = p.state + slot * p.s_state + 3 * c;
+   uint32_t s[3], x[kS];
++  if (p.pending_step && wrow < 0) return;
++  uint32_t* const wdst = p.win + wrow * p.s_win + (kS + 2) * c;
++  const int off = p.pending_step ? p.pending_step[wrow] : -1;
++  if (off >= 0) {
++    // This thread owns both channels; read the pending slice before overwriting wdst.
++    uint32_t wreg[kS + 2];
+ #pragma unroll
+-  for (int i = 0; i < 3; ++i)
+-    s[i] = st[i];
++    for (int i = 0; i < kS + 2; ++i) wreg[i] = wdst[i];
++    constexpr int kHalfStride = kS + 2;
++#pragma unroll
++    for (int i = 0; i < kS; ++i) {
++      if (i != off) continue;
++      s[0] = pack(half_at(wreg, i), half_at(wreg, i + 1));
++      s[1] = pack(half_at(wreg, i + 2), half_at(wreg, kHalfStride + i));
++      s[2] = pack(half_at(wreg, kHalfStride + i + 1), half_at(wreg, kHalfStride + i + 2));
++    }
++  } else {
++#pragma unroll
++    for (int i = 0; i < 3; ++i)
++      s[i] = st[i];
++  }
+ #pragma unroll
+   for (int t = 0; t < kS; ++t)
+     x[t] = p.x[(n * kS + t) * p.s_x + c];
+@@ -111,17 +134,25 @@ __global__ void __launch_bounds__(kThreads) conv_kernel(const __grid_constant__
+ #pragma unroll
+   for (int t = 0; t < kS; ++t)
+     p.out[(n * kS + t) * p.s_out + c] = pack(o[0][t], o[1][t]);
+-  constexpr int kWinPairs = (kS + 2) / 2;
+   // Window entries of channel 2c, then 2c+1: state[1..2], then the kS inputs.
+-  uint32_t* const wdst = p.win + wrow * p.s_win + (kS + 2) * c;
+-  wdst[0] = (s[0] >> 16) | (s[1] << 16);
++  if constexpr (kS == 3) {
++    wdst[0] = (s[0] >> 16) | (s[1] << 16);
++    wdst[1] = (x[0] & 0xffffu) | (x[1] << 16);
++    wdst[2] = (x[2] & 0xffffu) | (s[2] << 16);
++    wdst[3] = (s[2] >> 16) | (x[0] & 0xffff0000u);
++    wdst[4] = (x[1] >> 16) | (x[2] & 0xffff0000u);
++  } else {
++    constexpr int kWinPairs = (kS + 2) / 2;
++    wdst[0] = (s[0] >> 16) | (s[1] << 16);
+ #pragma unroll
+-  for (int i = 0; i < kS / 2; ++i)
+-    wdst[1 + i] = (x[2 * i] & 0xffffu) | (x[2 * i + 1] << 16);
+-  wdst[kWinPairs] = s[2];
++    for (int i = 0; i < kS / 2; ++i)
++      wdst[1 + i] = (x[2 * i] & 0xffffu) | (x[2 * i + 1] << 16);
++    wdst[kWinPairs] = s[2];
+ #pragma unroll
+-  for (int i = 0; i < kS / 2; ++i)
+-    wdst[kWinPairs + 1 + i] = (x[2 * i] >> 16) | (x[2 * i + 1] & 0xffff0000u);
++    for (int i = 0; i < kS / 2; ++i)
++      wdst[kWinPairs + 1 + i] = (x[2 * i] >> 16) | (x[2 * i + 1] & 0xffff0000u);
++  }
++  if (p.pending_step) return;
+   // New state: the last 3 inputs of channel 2c, then of 2c+1.
+   st[0] = (x[kS - 3] & 0xffffu) | (x[kS - 2] << 16);
+   st[1] = (x[kS - 1] & 0xffffu) | (x[kS - 3] & 0xffff0000u);
+@@ -132,8 +163,8 @@ __global__ void __launch_bounds__(kThreads) conv_kernel(const __grid_constant__
+ 
+ /// \brief Host launcher: one thread per bf16 channel pair, one grid row per request.
+ /// \tparam kUsePDL Launch with programmatic dependent launch.
+-/// \tparam kS Draft tokens per request (4 or 8).
+-template <bool kUsePDL, int kS>
++/// \tparam kS Draft tokens per request (3, 4, or 8).
++template <bool kUsePDL, int kS, typename... Cursor>
+ struct GdnVerifyConv {
+   static void
+   run(const tvm::ffi::TensorView x,
+@@ -143,7 +174,8 @@ struct GdnVerifyConv {
+       const tvm::ffi::TensorView out,
+       const tvm::ffi::TensorView state_idx,
+       const tvm::ffi::TensorView win_idx,
+-      int64_t pad_slot) {
++      int64_t pad_slot,
++      Cursor... cursor) {
+     using namespace host;
+     using namespace gdn_verify_conv;
+     auto T_ = SymbolicSize{"tokens"};
+@@ -155,13 +187,20 @@ struct GdnVerifyConv {
+     TensorMatcher({T_, C_}).with_dtype<bf16_t>().with_device(device).with_strides({-1, 1}).verify(out);
+     TensorMatcher({C_, 4}).with_dtype<bf16_t>().with_device(device).with_strides({4, 1}).verify(weight);
+     TensorMatcher({-1, C_, 3}).with_dtype<bf16_t>().with_device(device).with_strides({-1, 3, 1}).verify(state);
+-    TensorMatcher({-1, C_, kS + 2})
++    auto R_ = SymbolicSize{"window rows"};
++    TensorMatcher({R_, C_, kS + 2})
+         .with_dtype<bf16_t>()
+         .with_device(device)
+         .with_strides({-1, kS + 2, 1})
+         .verify(window);
+     TensorMatcher({B_}).with_dtype<int32_t, int64_t>().with_device(device).with_strides({1}).verify(state_idx);
+     TensorMatcher({B_}).with_dtype<int32_t, int64_t>().with_device(device).with_strides({1}).verify(win_idx);
++    const int32_t* pending = nullptr;
++    if constexpr (sizeof...(Cursor)) {
++      const auto& steps = (cursor, ...);
++      TensorMatcher({R_}).with_dtype<int32_t>().with_device(device).with_strides({1}).verify(steps);
++      pending = static_cast<const int32_t*>(steps.data_ptr());
++    }
+     const int64_t rows = B_.unwrap();
+     const int64_t dim = C_.unwrap();
+     RuntimeCheck(T_.unwrap() == rows * kS, "the conv takes kS draft tokens per request");
+@@ -181,6 +220,7 @@ struct GdnVerifyConv {
+         .out = static_cast<uint32_t*>(out.data_ptr()),
+         .state_idx = state_idx.data_ptr(),
+         .win_idx = win_idx.data_ptr(),
++        .pending_step = pending,
+         .s_x = x.stride(0) / 2,
+         .s_out = out.stride(0) / 2,
+         .s_state = state.stride(0) / 2,
+diff --git a/python/sglang/kernels/ops/attention/linear/gdn_replayssm_spec_decode.py b/python/sglang/kernels/ops/attention/linear/gdn_replayssm_spec_decode.py
+index f1d40700..78bb652b 100644
+--- a/python/sglang/kernels/ops/attention/linear/gdn_replayssm_spec_decode.py
++++ b/python/sglang/kernels/ops/attention/linear/gdn_replayssm_spec_decode.py
+@@ -1876,6 +1876,43 @@ def commit_gdn_replayssm_circular(
+     )
+ 
+ 
++@triton.jit
++def _commit_conv_step(pending, pending_slot, units, slots, steps, n, pad, su, ss, st):
++    i = tl.program_id(0) * 256 + tl.arange(0, 256)
++    unit = tl.load(units + i * su, i < n, -1)
++    slot = tl.load(slots + i * ss, i < n, pad)
++    valid = (unit >= 0) & (slot != pad)
++    step = -1 if steps is None else tl.load(steps + i * st, i < n, -1)
++    mask = valid if steps is None else valid & (step >= 0)
++    tl.store(pending + unit, step, mask)
++    if pending_slot is not None:
++        tl.store(pending_slot + unit, -1 if steps is None else slot, mask)
++
++
++def commit_conv_step(
++    pending: torch.Tensor,
++    units: torch.Tensor,
++    slots: torch.Tensor,
++    steps: torch.Tensor | None = None,
++    pad: int = -1,
++    pending_slot: torch.Tensor | None = None,
++) -> None:
++    """Update (or clear when ``steps is None``) each active request unit's pending conv offset."""
++    if len(slots):
++        _commit_conv_step[(triton.cdiv(len(slots), 256),)](
++            pending,
++            pending_slot,
++            units,
++            slots,
++            steps,
++            len(slots),
++            pad,
++            units.stride(0),
++            slots.stride(0),
++            steps.stride(0) if steps is not None else 0,
++        )
++
++
+ def commit_gdn_replayssm_after_verify(
+     *,
+     spec_state,  # MambaPool.SpeculativeState (all layers)
+@@ -1886,6 +1923,9 @@ def commit_gdn_replayssm_after_verify(
+     replay_indices: torch.Tensor,  # [B] ring row: request row or request unit
+     accept_lens: torch.Tensor,  # [B] committed verify positions, incl. the bonus
+     last_correct_step_indices: torch.Tensor,  # [B] conv rollback step
++    conv_pending_step: torch.Tensor | None = None,
++    conv_pending_slot: torch.Tensor | None = None,
++    defer_conv: bool = True,
+     fold_every_commit: bool,
+     max_spec_len: int | None = None,  # needed only without fold_every_commit
+     mamba_track_indices: torch.Tensor | None = None,
+@@ -1936,6 +1976,20 @@ def commit_gdn_replayssm_after_verify(
+         mamba_steps_to_track=mamba_steps_to_track,
+         null_block_id=null_block_id,
+     )
++    if conv_pending_step is not None:
++        defer = defer_conv and mamba_track_indices is None
++        steps = last_correct_step_indices if defer else None
++        commit_conv_step(
++            conv_pending_step,
++            replay_indices,
++            state_batch_indices,
++            steps,
++            null_block_id,
++            pending_slot=conv_pending_slot,
++        )
++        if defer:
++            return
++        src_indices_raw = replay_indices
+     # Wide scatter programs: measured on the layout with a bf16 SSM state.
+     # temporal: [..., HV, V, K]; replayssm_k: [..., H, ring, K].
+     HV, V, K = spec_state.temporal.shape[-3:]
+diff --git a/python/sglang/kernels/ops/mamba/gdn_verify_conv.py b/python/sglang/kernels/ops/mamba/gdn_verify_conv.py
+index 294dc1e6..e44ba6d0 100644
+--- a/python/sglang/kernels/ops/mamba/gdn_verify_conv.py
++++ b/python/sglang/kernels/ops/mamba/gdn_verify_conv.py
+@@ -1,4 +1,4 @@
+-"""CUDA causal conv1d for GDN target-verify draft windows (width 4, SiLU, 4 or 8 tokens)."""
++"""CUDA causal conv1d for GDN target-verify draft windows (width 4, SiLU, 3, 4, or 8 tokens)."""
+ 
+ from __future__ import annotations
+ 
+@@ -16,7 +16,7 @@ from sglang.kernels.jit.utils import (
+ if TYPE_CHECKING:
+     from tvm_ffi.module import Module
+ 
+-_SUPPORTED_DRAFT_TOKENS = (4, 8)
++_SUPPORTED_DRAFT_TOKENS = (3, 4, 8)
+ _WIDTH = 4
+ _INDEX_DTYPES = (torch.int32, torch.int64)
+ 
+@@ -32,7 +32,10 @@ def _jit_gdn_verify_conv_module(draft_token_num: int) -> Module:
+         "gdn_verify_conv",
+         *args,
+         cuda_files=["mamba/gdn_verify_conv.cuh"],
+-        cuda_wrappers=[("conv", f"GdnVerifyConv<{args}>::run")],
++        cuda_wrappers=[
++            ("conv", f"GdnVerifyConv<{args}>::run"),
++            ("conv_lazy", f"GdnVerifyConv<{args}, tvm::ffi::TensorView>::run"),
++        ],
+     )
+ 
+ 
+@@ -107,9 +110,11 @@ def gdn_verify_conv(
+     *,
+     draft_token_num: int,
+     pad_slot_id: int = -1,
++    pending_step: torch.Tensor | None = None,
+ ) -> torch.Tensor:
+     out = torch.empty(x.shape, dtype=x.dtype, device=x.device)
+-    _jit_gdn_verify_conv_module(draft_token_num).conv(
++    module = _jit_gdn_verify_conv_module(draft_token_num)
++    args = (
+         x,
+         weight,
+         conv_states,
+@@ -119,4 +124,8 @@ def gdn_verify_conv(
+         window_indices,
+         pad_slot_id,
+     )
++    if pending_step is None:
++        module.conv(*args)
++    else:
++        module.conv_lazy(*args, pending_step)
+     return out
+diff --git a/python/sglang/srt/environ.py b/python/sglang/srt/environ.py
+index 14b892b4..57cdf999 100644
+--- a/python/sglang/srt/environ.py
++++ b/python/sglang/srt/environ.py
+@@ -2889,6 +2889,9 @@ class Envs:
+     # Run the GDN ReplaySSM target verify in a tcgen05 CUDA kernel on SM100 and
+     # SM103; other GPUs and layouts keep the Triton kernel.
+     SGLANG_ENABLE_GDN_REPLAYSSM_VERIFY_CUDA = EnvBool(False)
++    # Keep GDN verify conv history in per-request deduplicated windows across
++    # consecutive verify steps instead of scattering conv_states every step.
++    SGLANG_GDN_LAZY_CONV_COMMIT = EnvBool(False)
+ 
+     # ===================================================================
+     # Plugin system
+diff --git a/python/sglang/srt/layers/attention/hybrid_linear_attn_backend.py b/python/sglang/srt/layers/attention/hybrid_linear_attn_backend.py
+index 5650ed6f..0d90e41d 100644
+--- a/python/sglang/srt/layers/attention/hybrid_linear_attn_backend.py
++++ b/python/sglang/srt/layers/attention/hybrid_linear_attn_backend.py
+@@ -80,6 +80,32 @@ _REPLAY_USE_PTX = torch.version.hip is None
+ _FULL_CG_PREFILL_MODES = (ForwardMode.EXTEND, ForwardMode.MIXED)
+ 
+ 
++def _drain_gdn_conv_history(backend, *, layer_id=None, prefill_rows=None) -> None:
++    """Materialize deferred conv windows into conv_states before a non-verify forward."""
++    pool = getattr(backend, "state_pool", None)
++    if (
++        getattr(pool, "replayssm_conv_pending_step", None) is None
++        or pool.replayssm_is_kda
++        or getattr(backend, "is_draft_worker", False)
++    ):
++        return
++    if (
++        prefill_rows is None
++        and getattr(backend, "state_layer_indices", {}).get(layer_id, 0) != 0
++    ):
++        return
++    if prefill_rows is None:
++        units = backend.forward_metadata.request_units
++    else:
++        units = backend._request_ids.ids(prefill_rows)
++    if units is None:
++        raise RuntimeError("GDN conv drain requires resolved request units")
++    if units.numel() == 0:
++        return
++    slots = backend.forward_metadata.mamba_cache_indices[: len(units)]
++    pool.drain_pending_conv(units, slots)
++
++
+ class MambaAttnBackendBase(AttentionBackend):
+     supports_mis: bool = False
+ 
+@@ -1897,6 +1923,9 @@ class HybridLinearAttnBackend(AttentionBackend):
+             self.linear_attn_backend.refresh_prefill_graph_metadata(
+                 capture_metadata, forward_batch
+             )
++            _drain_gdn_conv_history(
++                self.linear_attn_backend, prefill_rows=forward_batch.req_pool_indices
++            )
+         elif not forward_batch.forward_mode.is_draft_extend_v2():
+             self.linear_attn_backend.init_forward_metadata(forward_batch)
+ 
+@@ -1995,6 +2024,10 @@ class HybridLinearAttnBackend(AttentionBackend):
+             return self.full_attn_backend.forward_decode(
+                 q, k, v, layer, forward_batch, save_kv_cache, **kwargs
+             )
++        _drain_gdn_conv_history(
++            self.linear_attn_backend,
++            layer_id=getattr(layer, "layer_id", kwargs.get("layer_id")),
++        )
+         return self.linear_attn_backend.forward_decode(
+             q=q,
+             k=k,
+@@ -2025,6 +2058,15 @@ class HybridLinearAttnBackend(AttentionBackend):
+             return self.full_attn_backend.forward_extend(
+                 q, k, v, layer, forward_batch, save_kv_cache, **kwargs
+             )
++        if (
++            not forward_batch.forward_mode.is_target_verify()
++            and getattr(self.linear_attn_backend, "prefill_graph_metadata", None)
++            is None
++        ):
++            _drain_gdn_conv_history(
++                self.linear_attn_backend,
++                layer_id=getattr(layer, "layer_id", kwargs.get("layer_id")),
++            )
+         return self.linear_attn_backend.forward_extend(
+             q=q,
+             k=k,
+@@ -2218,6 +2260,14 @@ class HybridLinearAttnBackend(AttentionBackend):
+                 replay_indices=state_slots.request_units[:request_number],
+                 accept_lens=last_correct_step_indices + 1,
+                 last_correct_step_indices=last_correct_step_indices,
++                **(
++                    mamba_pool.lazy_conv_commit_options(
++                        getattr(self.linear_attn_backend, "_model_runner", None),
++                        mamba_track_indices,
++                    )
++                    if hasattr(mamba_pool, "lazy_conv_commit_options")
++                    else {}
++                ),
+                 fold_every_commit=True,
+                 mamba_track_indices=mamba_track_indices,
+                 mamba_steps_to_track=mamba_steps_to_track,
+diff --git a/python/sglang/srt/layers/attention/linear/gdn_backend.py b/python/sglang/srt/layers/attention/linear/gdn_backend.py
+index bf1208af..f0c26b47 100644
+--- a/python/sglang/srt/layers/attention/linear/gdn_backend.py
++++ b/python/sglang/srt/layers/attention/linear/gdn_backend.py
+@@ -20,6 +20,9 @@ from sglang.kernels.ops.mamba.gdn_prefill_track import (
+     gdn_track_ssm_state,
+ )
+ from sglang.kernels.ops.mamba.kda_prefill_track import kda_track_ssm_state
++from sglang.kernels.ops.mamba.mamba_state_scatter_triton import (
++    fused_conv_window_scatter_with_mask,
++)
+ from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+ from sglang.srt.environ import envs
+ from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
+@@ -655,7 +658,7 @@ class GDNKernelDispatcher:
+ 
+ 
+ # The CUDA verify conv is measured and prewarmed with this many draft tokens.
+-_CUDA_VERIFY_CONV_DRAFT_TOKENS = 4
++_CUDA_VERIFY_CONV_DRAFT_TOKENS = (3, 4, 8)
+ 
+ 
+ def _uses_cuda_verify_conv(
+@@ -676,7 +679,7 @@ def _uses_cuda_verify_conv(
+     HV, V, K = temporal_shape[-3:]
+     H = (conv_dim - HV * V) // (2 * K)
+     return (
+-        draft_token_num == _CUDA_VERIFY_CONV_DRAFT_TOKENS
++        draft_token_num in _CUDA_VERIFY_CONV_DRAFT_TOKENS
+         and state_dtype == torch.bfloat16
+         and conv_dtype == torch.bfloat16
+         and is_measured_gdn_layout(H=H, HV=HV, K=K, V=V)
+@@ -807,19 +810,41 @@ class GDNAttnBackend(MambaAttnBackendBase):
+         # _assert_lossless_verify_kernel).
+         self._lossless_kernel_checked = False
+         draft_token_num = get_spec().speculative_num_draft_tokens
+-        self._verify_conv_cuda = _uses_cuda_verify_conv(
++        pool = self.state_pool
++        lazy_conv = (
++            envs.SGLANG_GDN_LAZY_CONV_COMMIT.get()
++            and not self.is_draft_worker
++            and not self.enable_unified_memory
++            and getattr(model_runner.server_args, "disable_radix_cache", None) is True
++            and pool.replayssm_spec_write_pos is not None
++            and not pool.replayssm_is_kda
++            and len(pool.mamba_cache.conv) == 1
++            and pool.mamba_cache.conv[0].dtype == torch.bfloat16
++            and self.conv_states_shape[-2] % 2 == 0
++            and is_cuda()
++            and torch.cuda.get_device_capability(model_runner.device)[0] >= 8
++            and draft_token_num in _CUDA_VERIFY_CONV_DRAFT_TOKENS
++        )
++        self._verify_conv_cuda = lazy_conv or _uses_cuda_verify_conv(
+             draft_token_num=draft_token_num,
+             conv_dim=self.conv_states_shape[-2],
+-            temporal_shape=tuple(self.state_pool.mamba_cache.temporal.shape),
+-            state_dtype=self.state_pool.mamba_cache.temporal.dtype,
+-            conv_dtype=self.state_pool.mamba_cache.conv[0].dtype,
++            temporal_shape=tuple(pool.mamba_cache.temporal.shape),
++            state_dtype=pool.mamba_cache.temporal.dtype,
++            conv_dtype=pool.mamba_cache.conv[0].dtype,
+         )
+         if self._verify_conv_cuda:
+             from sglang.kernels.ops.mamba.gdn_verify_conv import (
+                 _jit_gdn_verify_conv_module,
++                gdn_verify_conv_window,
+             )
+ 
+             _jit_gdn_verify_conv_module(draft_token_num)
++            if lazy_conv:
++                window = gdn_verify_conv_window(
++                    pool.mamba_cache.intermediate_conv_window[0][0]
++                )
++                if window is not None and window.shape[2] == draft_token_num + 2:
++                    pool.enable_lazy_conv_commit()
+         # The kernel's KernelSpec admits SM100 and SM103 only; other GPUs keep Triton.
+         self._replayssm_verify_cuda = (
+             envs.SGLANG_ENABLE_GDN_REPLAYSSM_VERIFY_CUDA.get()
+@@ -1048,8 +1073,10 @@ class GDNAttnBackend(MambaAttnBackendBase):
+         forward_batch: ForwardBatch,
+         in_capture: bool = False,
+     ):
+-        # Graph replay must not reuse an eager batch's schedule.
++        # Graph replay must not reuse an eager batch's schedule or conv fallback.
+         self.kernel_prefill_metadata = None
++        if getattr(self.state_pool, "replayssm_conv_pending_step", None) is not None:
++            self.state_pool.replayssm_conv_fallback_step = False
+         super().init_forward_metadata_out_graph(forward_batch, in_capture=in_capture)
+         self._init_target_verify_qkv_routing(forward_batch)
+ 
+@@ -1716,10 +1743,27 @@ class GDNAttnBackend(MambaAttnBackendBase):
+             batch_size = seq_len // forward_batch.spec_info.draft_token_num
+             draft_token_num = forward_batch.spec_info.draft_token_num
+             verify_conv_out = None
++            pending = getattr(mamba_pool, "replayssm_conv_pending_step", None)
++            if (
++                pending is not None
++                and self.state_layer_indices.get(layer.layer_id, 0) == 0
++            ):
++                mamba_pool.replayssm_conv_fallback_step = False
++            lazy = False
++            if pending is not None and forward_metadata.request_units is not None:
++                # Pin window rows to request units so inactive requests' windows stay live.
++                intermediate_state_indices = forward_metadata.request_units[:batch_size]
++                fixed = draft_token_num == intermediate_conv_window_cache.shape[1]
++                lazy = fixed and mamba_pool.lazy_conv_enabled(
++                    self._model_runner, forward_batch.mamba_track_indices
++                )
++            else:
++                pending = None
+             # An adaptive worker can switch widths; other widths keep the Triton conv.
+             if (
+                 self._verify_conv_cuda
+-                and draft_token_num == _CUDA_VERIFY_CONV_DRAFT_TOKENS
++                and draft_token_num in _CUDA_VERIFY_CONV_DRAFT_TOKENS
++                and (pending is None or lazy)
+             ):
+                 verify_conv_out = self._verify_conv_cuda_or_none(
+                     layer=layer,
+@@ -1730,10 +1774,22 @@ class GDNAttnBackend(MambaAttnBackendBase):
+                     window_indices=intermediate_state_indices[:batch_size],
+                     draft_token_num=draft_token_num,
+                     retrieve_next_token=retrieve_next_token,
++                    pending_step=pending,
+                 )
+             if verify_conv_out is not None:
+                 mixed_qkv = verify_conv_out
+             else:
++                if pending is not None:
++                    if lazy:
++                        mamba_pool.replayssm_conv_fallback_step = True
++                    rows = intermediate_state_indices
++                    fused_conv_window_scatter_with_mask(
++                        conv_states[None],
++                        intermediate_conv_window_cache[None],
++                        cache_indices[:batch_size],
++                        pending[rows],
++                        rows,
++                    )
+                 mixed_qkv_reshaped = mixed_qkv.view(
+                     batch_size, draft_token_num, -1
+                 ).transpose(1, 2)
+@@ -1975,6 +2031,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
+         window_indices: torch.Tensor,
+         draft_token_num: int,
+         retrieve_next_token: Optional[torch.Tensor],
++        pending_step: Optional[torch.Tensor] = None,
+     ) -> Optional[torch.Tensor]:
+         """The target-verify conv by the CUDA kernel, or None where it does not apply."""
+         from sglang.kernels.ops.mamba.gdn_verify_conv import (
+@@ -2005,6 +2062,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
+             conv_state_indices,
+             window_indices,
+             draft_token_num=draft_token_num,
++            pending_step=pending_step,
+         )
+ 
+     def _forward_extend_mis(
+diff --git a/python/sglang/srt/mem_cache/kv/state_storage.py b/python/sglang/srt/mem_cache/kv/state_storage.py
+index 091aa08d..2b588342 100644
+--- a/python/sglang/srt/mem_cache/kv/state_storage.py
++++ b/python/sglang/srt/mem_cache/kv/state_storage.py
+@@ -216,6 +216,12 @@ class StateStorage:
+         write_pos.index_fill_(0, indices, 0)
+         self.pool.replayssm_cache_base.index_fill_(0, indices, 0)
+         self.pool.replayssm_is_flush.index_fill_(0, indices, 0)
++        pending = getattr(self.pool, "replayssm_conv_pending_step", None)
++        if pending is not None:
++            pending.index_fill_(0, indices, -1)
++        pending_slot = getattr(self.pool, "replayssm_conv_pending_slot", None)
++        if pending_slot is not None:
++            pending_slot.index_fill_(0, indices, -1)
+ 
+     def alloc_ping_pong_buffer(self, table, req: Req) -> bool:
+         """Return False if slots are exhausted. Lazy mode starts with one slot
+@@ -263,6 +269,9 @@ class StateStorage:
+         it frees here, so an open free group holds them without a copy."""
+         mamba_index = req.kv.mamba_pool_idx
+         assert mamba_index is not None, "double free? mamba_index is None"
++        invalidate = getattr(self.pool, "invalidate_pending_conv_slots", None)
++        if invalidate is not None:
++            invalidate(mamba_index.unsqueeze(0))
+         self.slots.free(mamba_index.unsqueeze(0), owned=True)
+         req.kv.mamba_pool_idx = None
+ 
+@@ -292,6 +301,12 @@ class StateStorage:
+             req.kv.mamba_needs_clear = False
+ 
+     def clear(self) -> None:
++        pending = getattr(self.pool, "replayssm_conv_pending_step", None)
++        if pending is not None:
++            pending.fill_(-1)
++        pending_slot = getattr(self.pool, "replayssm_conv_pending_slot", None)
++        if pending_slot is not None:
++            pending_slot.fill_(-1)
+         self.slots.clear()
+         self.short_conv_pool.clear()
+         self.ngram_pool.clear()
+diff --git a/python/sglang/srt/mem_cache/memory_pool.py b/python/sglang/srt/mem_cache/memory_pool.py
+index 9d14d186..22c8896a 100644
+--- a/python/sglang/srt/mem_cache/memory_pool.py
++++ b/python/sglang/srt/mem_cache/memory_pool.py
+@@ -1330,6 +1330,10 @@ class MambaPool:
+                 if enable_linear_replayssm_spec and not self.replayssm_spec_fold
+                 else None
+             )
++            # Activated once the CUDA verify conv is ready, before graph capture.
++            self.replayssm_conv_fallback_step = False
++            self.replayssm_conv_pending_step = None
++            self.replayssm_conv_pending_slot = None
+             self.replayssm_cache_base = (
+                 torch.zeros((spec_state_size + 1,), dtype=torch.int32, device=device)
+                 if enable_linear_replayssm_spec and not self.replayssm_spec_fold
+@@ -1385,6 +1389,98 @@ class MambaPool:
+             ),
+         )
+ 
++    def enable_lazy_conv_commit(self) -> None:
++        if self.replayssm_conv_pending_step is None:
++            self.replayssm_conv_pending_step = torch.full_like(
++                self.replayssm_spec_write_pos, -1
++            )
++            self.replayssm_conv_pending_slot = torch.full_like(
++                self.replayssm_spec_write_pos, -1
++            )
++
++    def lazy_conv_enabled(self, runner, track_indices) -> bool:
++        args = getattr(runner, "server_args", None)
++        return (
++            getattr(args, "disable_radix_cache", None) is True
++            and track_indices is None
++            and not self.replayssm_conv_fallback_step
++            and self.replayssm_conv_pending_step is not None
++        )
++
++    def lazy_conv_commit_options(
++        self, runner, track_indices, width: int | None = None
++    ) -> dict:
++        pending = self.replayssm_conv_pending_step
++        if pending is None:
++            return {}
++        if width is None:
++            from sglang.srt.runtime_context import get_spec
++
++            width = get_spec().speculative_num_draft_tokens
++        fixed = width == self.mamba_cache.intermediate_conv_window[0].shape[2]
++        defer = fixed and self.lazy_conv_enabled(runner, track_indices)
++        self.replayssm_conv_fallback_step = False
++        return dict(
++            conv_pending_step=pending,
++            conv_pending_slot=self.replayssm_conv_pending_slot,
++            defer_conv=defer,
++        )
++
++    def drain_pending_conv(self, units: torch.Tensor, slots: torch.Tensor) -> None:
++        pending = self.replayssm_conv_pending_step
++        if pending is None or units.numel() == 0:
++            return
++        from sglang.kernels.ops.attention.linear.gdn_replayssm_spec_decode import (
++            commit_conv_step,
++        )
++        from sglang.kernels.ops.mamba.mamba_state_scatter_triton import (
++            fused_conv_window_scatter_with_mask,
++        )
++
++        state = self.get_speculative_mamba2_params_all_layers()
++        fused_conv_window_scatter_with_mask(
++            state.conv[0],
++            state.intermediate_conv_window[0],
++            slots,
++            pending[units],
++            units,
++        )
++        commit_conv_step(
++            pending, units, slots, pending_slot=self.replayssm_conv_pending_slot
++        )
++
++    def invalidate_pending_conv_slots(self, slots) -> None:
++        """Clear any deferred conv cursor still pointing at physical ``slots``."""
++        pending = self.replayssm_conv_pending_step
++        pending_slot = self.replayssm_conv_pending_slot
++        if pending is None or pending_slot is None:
++            return
++        slot_t = (
++            slots.to(device=pending_slot.device, dtype=pending_slot.dtype).reshape(-1)
++            if isinstance(slots, torch.Tensor)
++            else torch.as_tensor(
++                slots, device=pending_slot.device, dtype=pending_slot.dtype
++            ).reshape(-1)
++        )
++        if slot_t.numel() == 0:
++            return
++        match = torch.isin(pending_slot, slot_t)
++        pending.masked_fill_(match, -1)
++        pending_slot.masked_fill_(match, -1)
++
++    def drain_all_pending_conv(self) -> None:
++        """Materialize every pending conv window before host backup or slot copies."""
++        pending = self.replayssm_conv_pending_step
++        pending_slot = self.replayssm_conv_pending_slot
++        if pending is None or pending_slot is None:
++            return
++        active = (pending >= 0) & (pending_slot >= 0)
++        units = torch.nonzero(active, as_tuple=False).reshape(-1)
++        if units.numel() == 0:
++            return
++        slots = pending_slot[units]
++        self.drain_pending_conv(units, slots)
++
+     def get_speculative_mamba2_params_all_layers(self) -> SpeculativeState:
+         assert isinstance(self.mamba_cache, self.SpeculativeState)
+         return self.mamba_cache
+@@ -1435,6 +1531,7 @@ class MambaPool:
+ 
+     def clear_slots(self, indices: torch.Tensor):
+         """Zero out mamba state at the given pool indices. Must run on forward stream."""
++        self.invalidate_pending_conv_slots(indices)
+         for sibling in self._slot_siblings:
+             sibling.reset_slots(indices)
+         idx64 = indices.to(torch.int64)
+@@ -1492,6 +1589,7 @@ class MambaPool:
+                 f"(write_pos==0), got {src_wp.tolist()} for src "
+                 f"{src_indices.tolist()}"
+             )
++        self.drain_all_pending_conv()
+         if self._should_fuse_slot_ops():
+             from sglang.srt.mem_cache.mamba_slot_fused import fused_copy_conv_slots
+ 
+@@ -1515,6 +1613,7 @@ class MambaPool:
+             sibling.copy_slots(src_indices, dst_indices)
+ 
+     def get_cpu_copy(self, indices):
++        self.drain_all_pending_conv()
+         current_platform.synchronize()
+         conv_cpu = [
+             conv[:, indices].to("cpu", non_blocking=True)
+@@ -1530,6 +1629,7 @@ class MambaPool:
+         return conv_cpu, temporal_cpu
+ 
+     def load_cpu_copy(self, mamba_cache_cpu, indices):
++        self.invalidate_pending_conv_slots(indices)
+         # The trailing element exists exactly when this instance registered siblings:
+         # the pool that saved the copy is the pool that loads it.
+         siblings_cpu = None
+diff --git a/python/sglang/srt/speculative/spec_utils.py b/python/sglang/srt/speculative/spec_utils.py
+index 4242fe43..5468c747 100644
+--- a/python/sglang/srt/speculative/spec_utils.py
++++ b/python/sglang/srt/speculative/spec_utils.py
+@@ -1210,6 +1210,13 @@ def commit_mamba_states_after_verify(
+             replay_indices=replay_indices,
+             accept_lens=accept_lens,
+             last_correct_step_indices=last_correct_step_indices,
++            **(
++                mamba_pool.lazy_conv_commit_options(
++                    model_runner, replay_track_indices, draft_token_num
++                )
++                if hasattr(mamba_pool, "lazy_conv_commit_options")
++                else {}
++            ),
+             max_spec_len=draft_token_num,
+             fold_every_commit=spec_state.temporal.dtype != torch.float32,
+             mamba_track_indices=replay_track_indices,
+diff --git a/test/registered/kernels/ops/mamba/test_gdn_verify_conv_cuda.py b/test/registered/kernels/ops/mamba/test_gdn_verify_conv_cuda.py
+index a3650ac3..dc958345 100644
+--- a/test/registered/kernels/ops/mamba/test_gdn_verify_conv_cuda.py
++++ b/test/registered/kernels/ops/mamba/test_gdn_verify_conv_cuda.py
+@@ -1,6 +1,8 @@
+-"""CUDA conv for GDN target-verify draft windows (width 4 and 8): bitwise parity with Triton."""
++"""CUDA conv for GDN target-verify draft windows (width 3, 4, and 8) and lazy conv commit."""
+ 
++import random
+ import unittest
++from types import SimpleNamespace
+ 
+ import torch
+ 
+@@ -88,7 +90,7 @@ def _bits(t):
+ )
+ class TestGdnVerifyConvCuda(CustomTestCase):
+     def test_matches_triton_conv(self):
+-        for draft in (4, 8):
++        for draft in (3, 4, 8):
+             for dim in (8192, 1288):
+                 for index_dtype in (torch.int32, torch.int64):
+                     for rows in (1, 5, 13):
+@@ -114,7 +116,7 @@ class TestGdnVerifyConvCuda(CustomTestCase):
+                             )
+ 
+     def test_pad_rows_are_left_alone(self):
+-        for draft in (4, 8):
++        for draft in (3, 4, 8):
+             with self.subTest(draft=draft):
+                 case = _case(7, 1288, 6, torch.int64, draft=draft, pad_row=2)
+                 triton_case, cuda_case = _clone(case), _clone(case)
+@@ -139,7 +141,7 @@ class TestGdnVerifyConvCuda(CustomTestCase):
+                 self.assertFalse(cuda_case["window"][2].any().item())
+ 
+     def test_cuda_graph_replay(self):
+-        for draft in (4, 8):
++        for draft in (3, 4, 8):
+             with self.subTest(draft=draft):
+                 case = _case(3, 8192, 9, torch.int32, draft=draft)
+                 eager_case = _clone(case)
+@@ -164,7 +166,7 @@ class TestGdnVerifyConvCuda(CustomTestCase):
+                 )
+ 
+     def test_layout_gate(self):
+-        for draft in (4, 8):
++        for draft in (3, 4, 8):
+             with self.subTest(draft=draft):
+                 case = _case(0, 1288, 4, torch.int32, draft=draft)
+                 view = _window_view(case["window"], draft=draft)
+@@ -192,7 +194,7 @@ class TestGdnVerifyConvCuda(CustomTestCase):
+                 self.assertTrue(ok())
+                 self.assertFalse(ok(bias=case["weight"][:, 0]))
+                 self.assertFalse(ok(activation=None))
+-                self.assertFalse(ok(draft_token_num=3))
++                self.assertFalse(ok(draft_token_num=5))
+                 self.assertFalse(ok(retrieve_next_token=case["window_indices"]))
+                 self.assertFalse(ok(weight=case["weight"].float()))
+                 self.assertIsNone(
+@@ -201,6 +203,317 @@ class TestGdnVerifyConvCuda(CustomTestCase):
+                     )
+                 )
+ 
++    def test_lazy_conv_commit_entry_points_drain_slot_reuse_and_cuda_graph(self):
++        from unittest.mock import patch
++
++        from sglang.kernels.ops.attention.linear.gdn_replayssm_spec_decode import (
++            commit_conv_step,
++            commit_gdn_replayssm_after_verify,
++        )
++        from sglang.kernels.ops.mamba.mamba_state_scatter_triton import (
++            fused_conv_window_scatter_with_mask,
++        )
++        from sglang.srt.mem_cache.memory_pool import MambaPool
++
++        batch, dim, layers = 16, 1288, 2
++        for draft in (3, 4, 8):
++            with self.subTest(draft=draft):
++                gen = torch.Generator(device=DEVICE).manual_seed(11 + draft)
++                x = torch.randn(
++                    layers,
++                    batch * draft,
++                    dim,
++                    device=DEVICE,
++                    dtype=torch.bfloat16,
++                    generator=gen,
++                )
++                w = torch.randn(
++                    layers, dim, 4, device=DEVICE, dtype=torch.bfloat16, generator=gen
++                )
++                eager_state = torch.randn(
++                    layers,
++                    batch,
++                    dim,
++                    3,
++                    device=DEVICE,
++                    dtype=torch.bfloat16,
++                    generator=gen,
++                )
++                lazy_state = eager_state.clone()
++                eager_win = torch.empty(
++                    layers,
++                    batch + 1,
++                    dim,
++                    draft + 2,
++                    device=DEVICE,
++                    dtype=torch.bfloat16,
++                )
++                lazy_win = torch.empty_like(eager_win)
++                slots = torch.randperm(batch, device=DEVICE, dtype=torch.int32)
++                units = torch.randperm(batch, device=DEVICE, dtype=torch.int32)
++                positions = torch.arange(batch, device=DEVICE, dtype=torch.int32)
++                steps = slots % draft
++
++                pool = MambaPool.__new__(MambaPool)
++                pool.replayssm_spec_write_pos = torch.zeros(
++                    (batch + 1,), device=DEVICE, dtype=torch.int32
++                )
++                pool.replayssm_conv_fallback_step = False
++                pool.replayssm_conv_pending_step = None
++                pool.replayssm_conv_pending_slot = None
++                pool.enable_lazy_conv_commit()
++                lazy_view = lazy_win.unfold(-1, 3, 1).transpose(2, 3)
++                pool.mamba_cache = SimpleNamespace(
++                    conv=[lazy_state],
++                    intermediate_conv_window=[lazy_view],
++                    temporal=torch.empty(
++                        (layers, batch, 4, 16, 16), device=DEVICE, dtype=torch.bfloat16
++                    ),
++                    replayssm_d=torch.empty(
++                        (layers, batch, 4, 8, 16), device=DEVICE, dtype=torch.bfloat16
++                    ),
++                    replayssm_k=torch.empty(
++                        (layers, batch, 4, 8, 16), device=DEVICE, dtype=torch.bfloat16
++                    ),
++                    replayssm_g=None,
++                    replayssm_rawv=None,
++                    replayssm_rawk=None,
++                )
++                pool.get_speculative_mamba2_params_all_layers = lambda: pool.mamba_cache
++                runner = SimpleNamespace(
++                    server_args=SimpleNamespace(disable_radix_cache=True)
++                )
++
++                def run_eager():
++                    outs = [
++                        gdn_verify_conv(
++                            a, b, c, v, slots, positions, draft_token_num=draft
++                        )
++                        for a, b, c, v in zip(x, eager_state, w, eager_win)
++                    ]
++                    fused_conv_window_scatter_with_mask(
++                        eager_state,
++                        eager_win.unfold(-1, 3, 1).transpose(2, 3),
++                        slots,
++                        steps,
++                        positions,
++                    )
++                    return outs
++
++                def run_lazy(defer=True):
++                    outs = [
++                        gdn_verify_conv(
++                            a,
++                            b,
++                            c,
++                            v,
++                            slots,
++                            units,
++                            draft_token_num=draft,
++                            pending_step=pool.replayssm_conv_pending_step,
++                        )
++                        for a, b, c, v in zip(x, lazy_state, w, lazy_win)
++                    ]
++                    opts = pool.lazy_conv_commit_options(runner, None, width=draft)
++                    if not defer:
++                        opts["defer_conv"] = False
++                    with (
++                        patch(
++                            "sglang.kernels.ops.attention.linear.gdn_replayssm_spec_decode.commit_gdn_replayssm_spec"
++                        ),
++                        patch(
++                            "sglang.kernels.ops.attention.linear.gdn_replayssm_spec_decode.commit_gdn_replayssm_circular"
++                        ),
++                    ):
++                        commit_gdn_replayssm_after_verify(
++                            spec_state=pool.mamba_cache,
++                            write_pos=pool.replayssm_spec_write_pos,
++                            cache_base=pool.replayssm_spec_write_pos,
++                            is_flush=pool.replayssm_spec_write_pos,
++                            state_batch_indices=slots,
++                            replay_indices=units,
++                            accept_lens=steps + 1,
++                            last_correct_step_indices=steps,
++                            fold_every_commit=True,
++                            **opts,
++                        )
++                    return outs
++
++                # Multi-step reordered deferred verify matches eager bit-for-bit.
++                for _ in range(3):
++                    for a, b in zip(run_eager(), run_lazy(defer=True)):
++                        self.assertTrue(torch.equal(_bits(a), _bits(b)))
++                    self.assertTrue(
++                        torch.equal(
++                            _bits(eager_win[:, :batch]), _bits(lazy_win[:, units])
++                        )
++                    )
++                    units = units.roll(1)
++                    slots = slots.roll(1)
++                    steps = (steps + 1) % draft
++                    x.normal_(generator=gen)
++
++                # drain_all_pending_conv() (used by get_cpu_copy/copy_from) materializes exact state.
++                pool.drain_all_pending_conv()
++                self.assertTrue(torch.equal(_bits(eager_state), _bits(lazy_state)))
++                self.assertTrue((pool.replayssm_conv_pending_step == -1).all().item())
++
++                # Slot release / load_cpu_copy invalidation protects restored slots from stale drain.
++                for a, b in zip(run_eager(), run_lazy(defer=True)):
++                    self.assertTrue(torch.equal(_bits(a), _bits(b)))
++                reuse_slot = slots[:2]
++                fresh = torch.randn(
++                    layers,
++                    2,
++                    dim,
++                    3,
++                    device=DEVICE,
++                    dtype=torch.bfloat16,
++                    generator=gen,
++                )
++                pool.invalidate_pending_conv_slots(reuse_slot)
++                eager_state[:, reuse_slot] = fresh
++                lazy_state[:, reuse_slot] = fresh
++                pool.drain_all_pending_conv()
++                self.assertTrue(
++                    torch.equal(_bits(lazy_state[:, reuse_slot]), _bits(fresh))
++                )
++                self.assertTrue(torch.equal(_bits(eager_state), _bits(lazy_state)))
++                x.normal_(generator=gen)
++                for a, b in zip(run_eager(), run_lazy(defer=False)):
++                    self.assertTrue(torch.equal(_bits(a), _bits(b)))
++                self.assertTrue(torch.equal(_bits(eager_state), _bits(lazy_state)))
++
++                # CUDA graph capture + mutated replay of lazy conv + commit_conv_step.
++                cg_state = eager_state.clone()
++                cg_win = torch.empty_like(lazy_win)
++                cg_pending = torch.full(
++                    (batch + 1,), -1, device=DEVICE, dtype=torch.int32
++                )
++                cg_pslot = torch.full(
++                    (batch + 1,), -1, device=DEVICE, dtype=torch.int32
++                )
++                # Warmup before capture.
++                _ = gdn_verify_conv(
++                    x[0],
++                    cg_state[0],
++                    w[0],
++                    cg_win[0],
++                    slots,
++                    units,
++                    draft_token_num=draft,
++                    pending_step=cg_pending,
++                )
++                commit_conv_step(cg_pending, units, slots, steps, pending_slot=cg_pslot)
++                cg_pending.fill_(-1)
++                cg_pslot.fill_(-1)
++                graph = torch.cuda.CUDAGraph()
++                with torch.cuda.graph(graph):
++                    cg_out = gdn_verify_conv(
++                        x[0],
++                        cg_state[0],
++                        w[0],
++                        cg_win[0],
++                        slots,
++                        units,
++                        draft_token_num=draft,
++                        pending_step=cg_pending,
++                    )
++                    commit_conv_step(
++                        cg_pending, units, slots, steps, pending_slot=cg_pslot
++                    )
++                cg_pending.fill_(-1)
++                cg_pslot.fill_(-1)
++                for _ in range(2):
++                    x[0].normal_(generator=gen)
++                    ref_out = gdn_verify_conv(
++                        x[0],
++                        eager_state[0],
++                        w[0],
++                        eager_win[0],
++                        slots,
++                        positions,
++                        draft_token_num=draft,
++                    )
++                    fused_conv_window_scatter_with_mask(
++                        eager_state[:1],
++                        eager_win[:1].unfold(-1, 3, 1).transpose(2, 3),
++                        slots,
++                        steps,
++                        positions,
++                    )
++                    graph.replay()
++                    torch.cuda.synchronize()
++                    self.assertTrue(torch.equal(_bits(cg_out), _bits(ref_out)))
++
++
++class TestGdnVerifyConvBitPackingCpu(CustomTestCase):
++    def test_bf16_history_packing_and_reordered_drain(self):
++        def pack(a, b):
++            return (a & 0xFFFF) | ((b & 0xFFFF) << 16)
++
++        def halves(words):
++            return [bits for word in words for bits in (word & 0xFFFF, word >> 16)]
++
++        def select_history(win, off):
++            u, j = halves(win), len(win) + off
++            return [
++                pack(u[off], u[off + 1]),
++                pack(u[off + 2], u[j]),
++                pack(u[j + 1], u[j + 2]),
++            ]
++
++        def pack_window(s, x):
++            first = pack(s[0] >> 16, s[1])
++            if len(x) == 3:
++                a, b, c = x
++                return [
++                    first,
++                    pack(a, b),
++                    pack(c, s[2]),
++                    pack(s[2] >> 16, a >> 16),
++                    pack(b >> 16, c >> 16),
++                ]
++            pairs = list(zip(x[::2], x[1::2]))
++            return (
++                [first]
++                + [pack(a, b) for a, b in pairs]
++                + [s[2]]
++                + [pack(a >> 16, b >> 16) for a, b in pairs]
++            )
++
++        rng = random.Random(0)
++        for draft in (3, 4, 8):
++            slots = rng.sample(range(64), 64)
++            state, ref, win, pending = {}, {}, {}, {}
++            for step in range(32):
++                for unit in rng.sample(range(64), 64 if step in (0, 31) else 47):
++                    slot = slots[unit]
++                    if step == 0 or rng.randrange(13) == 0:
++                        state[slot] = [rng.getrandbits(32) for _ in range(3)]
++                        ref[slot], pending[unit] = halves(state[slot]), -1
++                    off, expected = pending[unit], ref[slot]
++                    s = select_history(win[unit], off) if off >= 0 else state[slot]
++                    self.assertEqual(halves(s), expected)
++                    if step in (9, 20):
++                        state[slot], pending[unit] = s, -1
++                        a, b = halves([rng.getrandbits(32)])
++                        ref[slot] = expected[1:3] + [a] + expected[4:] + [b]
++                        state[slot] = [
++                            pack(s[0] >> 16, s[1]),
++                            pack(a, s[2]),
++                            pack(s[2] >> 16, b),
++                        ]
++                        continue
++                    x = [rng.getrandbits(32) for _ in range(draft)]
++                    left = expected[1:3] + halves(x)[::2]
++                    right = expected[4:] + halves(x)[1::2]
++                    win[unit] = pack_window(s, x)
++                    self.assertEqual(halves(win[unit]), left + right)
++                    off = pending[unit] = rng.randint(1, draft) - 1
++                    ref[slot] = left[off : off + 3] + right[off : off + 3]
++                    self.assertEqual(halves(select_history(win[unit], off)), ref[slot])
++
+ 
+ if __name__ == "__main__":
+     unittest.main()
+diff --git a/test/registered/unit/layers/attention/test_gdn_prefill_backend_policy.py b/test/registered/unit/layers/attention/test_gdn_prefill_backend_policy.py
+index bba7a0c5..b87aa060 100644
+--- a/test/registered/unit/layers/attention/test_gdn_prefill_backend_policy.py
++++ b/test/registered/unit/layers/attention/test_gdn_prefill_backend_policy.py
+@@ -652,7 +652,9 @@ class TestGDNSM100VerifyFastPaths(CustomTestCase):
+ 
+         with _on_sm100():
+             self.assertTrue(uses())
+-            self.assertFalse(uses(draft_token_num=8))
++            self.assertTrue(uses(draft_token_num=3))
++            self.assertTrue(uses(draft_token_num=8))
++            self.assertFalse(uses(draft_token_num=5))
+             self.assertFalse(uses(draft_token_num=None))
+             self.assertFalse(uses(state_dtype=torch.float32))
+             self.assertFalse(uses(conv_dtype=torch.float32))
+-- 
+2.56.1
+

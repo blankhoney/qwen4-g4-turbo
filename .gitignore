@@ -1,0 +1,53 @@
+# Local runtime state, tunnel PIDs/logs, and experiment/job outputs
+.runtime/
+runs/
+benchmarks/results/
+benchmarks/experiment_log.json
+experiments_b/*
+!experiments_b/bench_high_batch.py
+optimization/decision.tsv
+optimization/candidates/
+optimization/round3_candidates/
+optimization/DECISION_ARCHIVE_DRAFT.md
+optimization/generate_decision_archive.py
+optimization/ablation_plan.json
+patches/apply_r3_bf16_logits_buffer.py
+*.log
+*.pid
+
+# Large model weights, archives, compiled binaries, and caches
+*.safetensors
+*.bin
+*.pt
+*.pth
+*.gguf
+*.onnx
+*.tar
+*.tar.gz
+*.tar.zst
+*.tgz
+*.zst
+*.zip
+*.whl
+*.so
+*.o
+*.cubin
+*.ptx
+
+# Credentials and local environment files
+.env
+.env.*
+*auth*.json
+client_secret*.json
+credentials*.json
+*.pem
+*.key
+
+# Python & OS artifacts
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.DS_Store
+._*

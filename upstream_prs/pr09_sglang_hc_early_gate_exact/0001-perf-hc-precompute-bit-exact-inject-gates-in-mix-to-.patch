@@ -1,0 +1,577 @@
+From 69df93c75513b35b4a5d0d0647688e4678dd4457 Mon Sep 17 00:00:00 2001
+From: Blankhoney <52504143+blankhoney@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 08:27:54 +0000
+Subject: [PATCH] perf(hc): precompute bit-exact inject gates in mix() to skip
+ cold normed_residual read
+
+---
+ .../csrc/elementwise/hc_early_gate_exact.cuh  | 159 ++++++++++++++++++
+ .../ops/elementwise/hc_early_gate_exact.py    |  89 ++++++++++
+ python/sglang/srt/layers/hyperconnection.py   |  87 +++++++++-
+ .../ops/elementwise/test_hc_combine.py        | 143 ++++++++++++++++
+ 4 files changed, 474 insertions(+), 4 deletions(-)
+ create mode 100644 python/sglang/kernels/jit/csrc/elementwise/hc_early_gate_exact.cuh
+ create mode 100644 python/sglang/kernels/ops/elementwise/hc_early_gate_exact.py
+
+diff --git a/python/sglang/kernels/jit/csrc/elementwise/hc_early_gate_exact.cuh b/python/sglang/kernels/jit/csrc/elementwise/hc_early_gate_exact.cuh
+new file mode 100644
+index 00000000..c7cc1448
+--- /dev/null
++++ b/python/sglang/kernels/jit/csrc/elementwise/hc_early_gate_exact.cuh
+@@ -0,0 +1,159 @@
++#include <sgl_kernel/tensor.h>
++#include <sgl_kernel/utils.h>
++
++#include <sgl_kernel/math.cuh>
++#include <sgl_kernel/tile.cuh>
++#include <sgl_kernel/type.cuh>
++#include <sgl_kernel/utils.cuh>
++#include <sgl_kernel/vec.cuh>
++#include <sgl_kernel/warp.cuh>
++
++#include <tvm/ffi/container/tensor.h>
++
++namespace sglang {
++
++struct HcInjectGateParams {
++  const void *normed_residual, *inject_weight;
++  float* gates;
++};
++
++// Preserve hc_combine's 16B stripes, pair sums, and serial eight-warp fold
++// so gates match hc_combine bit-for-bit while reading normed_residual L2-hot.
++template <int64_t kHcCount, int64_t kHiddenSize, bool kUsePDL, typename Float>
++__global__ __launch_bounds__(256) void hc_inject_gate_exact_kernel(
++    const HcInjectGateParams __grid_constant__ params) {
++  using namespace device;
++  using Float2 = packed_t<Float>;
++  using Storage = AlignedVector<Float2, 4>;
++  constexpr uint32_t kVecLen = 8, kNumThreads = 256, kNumWarps = kNumThreads / kWarpThreads;
++  constexpr int64_t kRowSize = kHcCount * kHiddenSize;
++  constexpr uint32_t kVecsPerRow = kRowSize / kVecLen;
++  constexpr uint32_t kVecsPerThread = kVecsPerRow / kNumThreads;
++  const auto gmem = tile::Memory<Storage>::cta(kNumThreads);
++  const int64_t m = blockIdx.x;
++  const auto n_ptr = pointer::offset<Float>(params.normed_residual, m * kRowSize);
++  const auto w_ptr = static_cast<const Float*>(params.inject_weight);
++
++  PDLWaitPrimary<kUsePDL>();
++  Storage n_vec[kVecsPerThread];
++#pragma unroll
++  for (uint32_t j = 0; j < kVecsPerThread; ++j) {
++    n_vec[j] = gmem.load(n_ptr, j);
++  }
++  float acc[kHcCount];
++#pragma unroll
++  for (int c = 0; c < kHcCount; ++c) {
++    const auto wc_ptr = w_ptr + c * kRowSize;
++    float sum = 0.0f;
++#pragma unroll
++    for (uint32_t j = 0; j < kVecsPerThread; ++j) {
++      const Storage w_vec = gmem.load(wc_ptr, j);
++#pragma unroll
++      for (uint32_t i = 0; i < kVecLen / 2; ++i) {
++        const auto [nx, ny] = cast<fp32x2_t>(n_vec[j][i]);
++        const auto [wx, wy] = cast<fp32x2_t>(w_vec[i]);
++        sum += nx * wx + ny * wy;
++      }
++    }
++    acc[c] = warp::reduce_sum(sum);
++  }
++  __shared__ float smem[kHcCount][kNumWarps];
++  if (threadIdx.x % kWarpThreads == 0) {
++#pragma unroll
++    for (int c = 0; c < kHcCount; ++c) smem[c][threadIdx.x / kWarpThreads] = acc[c];
++  }
++  __syncthreads();
++  for (uint32_t c = threadIdx.x; c < kHcCount; c += kNumThreads) {
++    float total = 0.0f;
++#pragma unroll
++    for (uint32_t w = 0; w < kNumWarps; ++w) total += smem[c][w];
++    params.gates[m * kHcCount + c] = 2.0f / (1.0f + math::exp(-total / kHcCount));
++  }
++  PDLTriggerSecondary<kUsePDL>();
++}
++
++struct HcEarlyApplyParams {
++  const void *block_output, *residual;
++  const float* gates;
++  void* output;
++};
++
++// One branch per CTA with no shared memory or barriers; uses 32B loads on Blackwell
++// and 16B x 2 loads on earlier CUDA architectures.
++template <int64_t kHcCount, int64_t kHiddenSize, bool kUsePDL, typename Float>
++__global__ __launch_bounds__(kHiddenSize / 16) void hc_combine_apply_exact_kernel(
++    const HcEarlyApplyParams __grid_constant__ params) {
++  using namespace device;
++  using Float2 = packed_t<Float>;
++#if SGL_ARCH_BLACKWELL_OR_GREATER
++  using Storage = AlignedVector<Float2, 8>;
++  constexpr uint32_t kNumLoads = 1;
++#else
++  using Storage = AlignedVector<Float2, 4>;
++  constexpr uint32_t kNumLoads = 2;
++#endif
++  constexpr uint32_t kVecLen = kNumLoads == 1 ? 8 : 4;
++  constexpr auto kNumThreads = kHiddenSize / 16;
++  const auto gmem = tile::Memory<Storage>::cta(kNumThreads);
++  const int64_t bid = blockIdx.x;
++  const int64_t m = bid / kHcCount;
++  PDLWaitPrimary<kUsePDL>();
++  const float a = params.gates[bid];
++  const auto r_ptr = assume_global(static_cast<const Float*>(params.residual) + bid * kHiddenSize);
++  const auto y_ptr = assume_global(static_cast<const Float*>(params.block_output) + m * kHiddenSize);
++  const auto out_ptr = assume_global(static_cast<Float*>(params.output) + bid * kHiddenSize);
++#pragma unroll
++  for (uint32_t j = 0; j < kNumLoads; ++j) {
++    const auto r_vec = gmem.load(r_ptr, j);
++    const auto y_vec = gmem.load(y_ptr, j);
++    Storage out_vec;
++#pragma unroll
++    for (uint32_t i = 0; i < kVecLen; ++i) {
++      const auto [rx, ry] = cast<fp32x2_t>(r_vec[i]);
++      const auto [yx, yy] = cast<fp32x2_t>(y_vec[i]);
++      out_vec[i] = cast<Float2>(fp32x2_t{rx + a * yx, ry + a * yy});
++    }
++    gmem.store(out_ptr, out_vec, j);
++  }
++  PDLTriggerSecondary<kUsePDL>();
++}
++
++template <int64_t kHcCount, int64_t kHiddenSize, bool kUsePDL, typename Float>
++struct HcEarlyGateExact {
++  static_assert(sizeof(Float) == 2 && kHcCount > 0 && kHiddenSize > 0);
++  static_assert(kHiddenSize <= 16384 && kHiddenSize % 512 == 0);
++  static constexpr int64_t kWidth = kHcCount * kHiddenSize;
++  static_assert(kWidth % 2048 == 0);
++  using Tensor = tvm::ffi::TensorView;
++
++  static void gate(Tensor x, Tensor inject, Tensor gates) {
++    using namespace host;
++    SymbolicSize m{"num_tokens"};
++    SymbolicDevice dev;
++    dev.set_options<kDLCUDA>();
++    TensorMatcher({m, kWidth}).with_dtype<Float>().with_device(dev).verify(x);
++    TensorMatcher({kHcCount, kWidth}).with_dtype<Float>().with_device(dev).verify(inject);
++    TensorMatcher({m, kHcCount}).with_dtype<fp32_t>().with_device(dev).verify(gates);
++    if (!m.unwrap()) return;
++    const HcInjectGateParams params{x.data_ptr(), inject.data_ptr(), static_cast<float*>(gates.data_ptr())};
++    LaunchKernel(m.unwrap(), 256, dev.unwrap()).enable_pdl(kUsePDL)(
++        hc_inject_gate_exact_kernel<kHcCount, kHiddenSize, kUsePDL, Float>, params);
++  }
++
++  static void apply(Tensor y, Tensor r, Tensor gates, Tensor out) {
++    using namespace host;
++    SymbolicSize m{"num_tokens"};
++    SymbolicDevice dev;
++    dev.set_options<kDLCUDA>();
++    TensorMatcher({m, kHiddenSize}).with_dtype<Float>().with_device(dev).verify(y);
++    TensorMatcher({m, kWidth}).with_dtype<Float>().with_device(dev).verify(r).verify(out);
++    TensorMatcher({m, kHcCount}).with_dtype<fp32_t>().with_device(dev).verify(gates);
++    if (!m.unwrap()) return;
++    const HcEarlyApplyParams params{y.data_ptr(), r.data_ptr(), static_cast<const float*>(gates.data_ptr()),
++                                    out.data_ptr()};
++    LaunchKernel(m.unwrap() * kHcCount, kHiddenSize / 16, dev.unwrap()).enable_pdl(kUsePDL)(
++        hc_combine_apply_exact_kernel<kHcCount, kHiddenSize, kUsePDL, Float>, params);
++  }
++};
++
++}  // namespace sglang
+diff --git a/python/sglang/kernels/ops/elementwise/hc_early_gate_exact.py b/python/sglang/kernels/ops/elementwise/hc_early_gate_exact.py
+new file mode 100644
+index 00000000..bca312cd
+--- /dev/null
++++ b/python/sglang/kernels/ops/elementwise/hc_early_gate_exact.py
+@@ -0,0 +1,89 @@
++"""Precompute bit-exact FP32 hyper-connection gates and apply them after the block."""
++
++from __future__ import annotations
++
++from typing import TYPE_CHECKING
++
++import torch
++
++from sglang.kernels.jit.utils import (
++    cache_once,
++    is_arch_support_pdl,
++    load_jit,
++    make_cpp_args,
++)
++
++if TYPE_CHECKING:
++    from tvm_ffi.module import Module
++
++
++@cache_once
++def _jit_module(hc_count: int, hidden_size: int, dtype: torch.dtype) -> Module:
++    if dtype not in (torch.bfloat16, torch.float16):
++        raise ValueError("HC early gates require BF16 or FP16")
++    if (
++        hc_count < 1
++        or not 0 < hidden_size <= 16384
++        or hidden_size % 512
++        or (hc_count * hidden_size) % 2048
++    ):
++        raise ValueError(
++            "Expected positive HC, H in 512..16384 (multiple of 512), "
++            "and HC * H divisible by 2048"
++        )
++    args = make_cpp_args(hc_count, hidden_size, is_arch_support_pdl(), dtype)
++    kernel = f"HcEarlyGateExact<{args}>"
++    return load_jit(
++        "hc_early_gate_exact",
++        *args,
++        cuda_files=["elementwise/hc_early_gate_exact.cuh"],
++        cuda_wrappers=[
++            ("gate", f"{kernel}::gate"),
++            ("apply", f"{kernel}::apply"),
++        ],
++    )
++
++
++def _vector_input(x: torch.Tensor, align_bytes: int) -> torch.Tensor:
++    # Check raw data_ptr alignment (covers DLPack/sub-storage views with offset 0).
++    if x.data_ptr() % align_bytes != 0 or not x.is_contiguous():
++        return x.clone(memory_format=torch.contiguous_format)
++    return x
++
++
++def hc_inject_gate_exact(
++    normed_residual: torch.Tensor, inject_weight: torch.Tensor
++) -> torch.Tensor:
++    """Return [M, HC] FP32 gates, including the sigmoid and factor of two."""
++    x_2d = normed_residual.reshape(-1, normed_residual.shape[-1])
++    rows, width = x_2d.shape
++    hc = inject_weight.shape[0]
++    if hc < 1 or width % hc:
++        raise ValueError("Expected positive HC dividing the residual width")
++    module = _jit_module(hc, width // hc, x_2d.dtype)
++    gates = torch.empty((rows, hc), device=x_2d.device, dtype=torch.float32)
++    module.gate(_vector_input(x_2d, 16), _vector_input(inject_weight, 16), gates)
++    return gates
++
++
++def hc_combine_apply_exact(
++    block_output: torch.Tensor,
++    residual: torch.Tensor,
++    gates: torch.Tensor,
++    hc_count: int,
++    hidden_size: int,
++) -> torch.Tensor:
++    """Apply one saved gate per row and branch, rounding once to residual.dtype."""
++    orig_shape = residual.shape
++    y_2d = block_output.reshape(-1, hidden_size)
++    r_2d = residual.reshape(-1, hc_count * hidden_size)
++    g_2d = gates.reshape(-1, hc_count)
++    module = _jit_module(hc_count, hidden_size, r_2d.dtype)
++    out = torch.empty_like(r_2d, memory_format=torch.contiguous_format)
++    module.apply(
++        _vector_input(y_2d, 32),
++        _vector_input(r_2d, 32),
++        _vector_input(g_2d, 4),
++        out,
++    )
++    return out.reshape(orig_shape)
+diff --git a/python/sglang/srt/layers/hyperconnection.py b/python/sglang/srt/layers/hyperconnection.py
+index 5d13db02..169a1357 100644
+--- a/python/sglang/srt/layers/hyperconnection.py
++++ b/python/sglang/srt/layers/hyperconnection.py
+@@ -1,5 +1,5 @@
+ from functools import lru_cache
+-from typing import Optional
++from typing import NamedTuple, Optional, Union
+ 
+ import msgspec
+ import torch
+@@ -34,6 +34,26 @@ _HIP_COMBINE_NORM_MAX_ROWS = 512
+ _HIP_PREFILL_MIX_MIN_ROWS = 2048
+ 
+ 
++class _EarlyExactGate(NamedTuple):
++    gates: torch.Tensor
++
++    def tensor_split(self, sections: int) -> list["_EarlyExactGate"]:
++        return [_EarlyExactGate(g) for g in self.gates.tensor_split(sections)]
++
++    def can_apply(
++        self, block_2d: torch.Tensor, hyper_2d: torch.Tensor, hidden_size: int
++    ) -> bool:
++        return (
++            block_2d.is_cuda
++            and block_2d.shape[0] > 0
++            and block_2d.shape == (self.gates.shape[0], hidden_size)
++            and hyper_2d.shape
++            == (self.gates.shape[0], self.gates.shape[1] * hidden_size)
++            and block_2d.dtype == hyper_2d.dtype
++            and block_2d.device == hyper_2d.device
++        )
++
++
+ @lru_cache(None)
+ def _hc_gate_stream(device: int) -> torch.cuda.Stream:
+     return torch.cuda.Stream(device=device)
+@@ -325,7 +345,12 @@ class GatedResidual(nn.Module):
+         self,
+         hyper_input: torch.Tensor,
+         prepared_norm: Optional[torch.Tensor] = None,
+-    ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]]:
++    ) -> tuple[
++        torch.Tensor,
++        tuple[
++            torch.Tensor, torch.Tensor, Optional[Union[torch.Tensor, _EarlyExactGate]]
++        ],
++    ]:
+         """``prepared_norm`` is whatever ``combine_and_normalize`` returned for
+         ``hyper_input``: on the fused path, the [M, HC * NP] FP32 partial sums of
+         squares from ``hc_apply_inject``; otherwise, ``hc_norm(hyper_input)``.
+@@ -436,6 +461,29 @@ class GatedResidual(nn.Module):
+                 self.hc_count,
+                 self.hidden_size,
+             ).to(self.params_dtype)
++        if (
++            self.block_inject_weight is not None
++            and self._jit_combine_ok
++            and not (_is_hip or _is_npu or self._fused_hc_ok)
++            and not torch.compiler.is_compiling()
++            and hyper_input_normed.ndim == 2
++            and hyper_input_normed.shape[0] > 32
++            and self.hidden_size % 512 == 0
++            and self.hidden_size <= 4096
++            and hyper_input_normed.is_cuda
++            and hyper_input_normed.is_contiguous()
++            and hyper_input_normed.dtype in (torch.bfloat16, torch.float16)
++            and self.params_dtype == hyper_input.dtype == hyper_input_normed.dtype
++            and self.block_inject_weight.weight.dtype == hyper_input_normed.dtype
++        ):
++            from sglang.kernels.ops.elementwise.hc_early_gate_exact import (
++                hc_inject_gate_exact,
++            )
++
++            gates = hc_inject_gate_exact(
++                hyper_input_normed, self.block_inject_weight.weight
++            )
++            return mixed_input, (hyper_input, hyper_input, _EarlyExactGate(gates))
+         partials = None
+         stream = self._gate_stream
+         if (
+@@ -457,7 +505,9 @@ class GatedResidual(nn.Module):
+     def combine_and_normalize(
+         self,
+         block_output: torch.Tensor,
+-        residuals: tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]],
++        residuals: tuple[
++            torch.Tensor, torch.Tensor, Optional[Union[torch.Tensor, _EarlyExactGate]]
++        ],
+         next_norm: Optional[GroupedGemmaRMSNorm],
+     ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
+         """Return the combined residual and the next ``mix``'s ``prepared_norm``.
+@@ -477,6 +527,8 @@ class GatedResidual(nn.Module):
+                 h=hyper_input, y=block_output.contiguous(), g=partials
+             )
+             return out, (sumsq if next_norm is not None else None)
++        if isinstance(partials, _EarlyExactGate):
++            return self.combine(block_output, residuals), None
+         if (
+             partials is not None
+             and next_norm is not None
+@@ -524,7 +576,9 @@ class GatedResidual(nn.Module):
+     def combine(
+         self,
+         block_output: torch.Tensor,
+-        residuals: tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]],
++        residuals: tuple[
++            torch.Tensor, torch.Tensor, Optional[Union[torch.Tensor, _EarlyExactGate]]
++        ],
+     ) -> torch.Tensor:
+         hyper_input, hyper_input_normed, partials = residuals
+         if self._fused_hc_ok and partials is not None:
+@@ -533,6 +587,31 @@ class GatedResidual(nn.Module):
+             return hc_apply_inject(
+                 h=hyper_input, y=block_output.contiguous(), g=partials
+             )[0]
++        if isinstance(partials, _EarlyExactGate):
++            assert hyper_input.shape[-1] == self.hc_count * self.hidden_size
++            assert block_output.shape[-1] == self.hidden_size
++            if block_output.numel() == 0:
++                return hyper_input.to(self.params_dtype)
++            block_2d = block_output.reshape(-1, self.hidden_size)
++            hyper_2d = hyper_input.reshape(-1, self.hc_count * self.hidden_size)
++            if partials.can_apply(block_2d, hyper_2d, self.hidden_size):
++                from sglang.kernels.ops.elementwise.hc_early_gate_exact import (
++                    hc_combine_apply_exact,
++                )
++
++                return hc_combine_apply_exact(
++                    block_2d,
++                    hyper_2d,
++                    partials.gates,
++                    self.hc_count,
++                    self.hidden_size,
++                ).reshape(hyper_input.shape)
++            # Match _combine_compute's operand dtypes on rare non-CUDA or mixed-dtype inputs.
++            gates = partials.gates.to(hyper_2d.dtype)
++            combined = hyper_2d.unflatten(
++                -1, (self.hc_count, self.hidden_size)
++            ) + block_2d.unsqueeze(-2) * gates.unsqueeze(-1)
++            return combined.flatten(-2).reshape(hyper_input.shape).to(self.params_dtype)
+         if partials is not None:
+             from sglang.kernels.ops.elementwise.hc_combine_decode import (
+                 hc_combine_apply,
+diff --git a/test/registered/kernels/ops/elementwise/test_hc_combine.py b/test/registered/kernels/ops/elementwise/test_hc_combine.py
+index 86a8534d..9719318f 100644
+--- a/test/registered/kernels/ops/elementwise/test_hc_combine.py
++++ b/test/registered/kernels/ops/elementwise/test_hc_combine.py
+@@ -137,6 +137,149 @@ def test_hc_combine_3d_input():
+     torch.testing.assert_close(out, expected, **_TOLERANCES[dtype])
+ 
+ 
++@pytest.mark.skipif(
++    not torch.cuda.is_available() or torch.version.hip is not None,
++    reason="CUDA-only early gate JIT kernel",
++)
++@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
++@pytest.mark.parametrize("hs", [2048, 2560])
++@pytest.mark.parametrize("num_tokens", [33, 64, 512])
++def test_hc_early_gate_exact_matches_hc_combine_bitwise(dtype, hs, num_tokens):
++    from sglang.kernels.ops.elementwise.hc_early_gate_exact import (
++        hc_combine_apply_exact,
++        hc_inject_gate_exact,
++    )
++
++    block_output, residual, normed_residual, inject_weight = _make_inputs(
++        num_tokens, dtype, hc=HC_COUNT, hs=hs
++    )
++    want = hc_combine(
++        block_output, residual, normed_residual, inject_weight, HC_COUNT, hs
++    )
++    gates = hc_inject_gate_exact(normed_residual, inject_weight)
++    got = hc_combine_apply_exact(block_output, residual, gates, HC_COUNT, hs)
++    assert torch.equal(got.view(torch.int16), want.view(torch.int16))
++
++
++@pytest.mark.skipif(
++    not torch.cuda.is_available() or torch.version.hip is not None,
++    reason="CUDA-only early gate JIT kernel",
++)
++def test_hc_early_gate_exact_unaligned_ptr_and_mutated_cuda_graph():
++    from sglang.kernels.ops.elementwise.hc_early_gate_exact import (
++        hc_combine_apply_exact,
++        hc_inject_gate_exact,
++    )
++
++    hs, rows = 2048, 64
++    torch.manual_seed(7)
++    # 1-element flat-view offset forces data_ptr() % 32 == 2 (not 16B/32B aligned).
++    y_buf = torch.randn(rows * hs + 1, dtype=torch.bfloat16, device="cuda")
++    r_buf = torch.randn(rows * HC_COUNT * hs + 1, dtype=torch.bfloat16, device="cuda")
++    n_buf = torch.randn(rows * HC_COUNT * hs + 1, dtype=torch.bfloat16, device="cuda")
++    w = torch.randn(HC_COUNT, HC_COUNT * hs, dtype=torch.bfloat16, device="cuda") * 0.02
++    y = y_buf[1:].view(rows, hs)
++    r = r_buf[1:].view(rows, HC_COUNT * hs)
++    n = n_buf[1:].view(rows, HC_COUNT * hs)
++    assert y.data_ptr() % 32 == 2 and r.data_ptr() % 32 == 2 and n.data_ptr() % 32 == 2
++
++    # Capture aligned clones so stock hc_combine (unprotected 16B AlignedVector loads)
++    # receives aligned reference inputs while hc_early_gate_exact handles data_ptr % 32 == 2.
++    yc, rc, nc = y.clone(), r.clone(), n.clone()
++    warm_g = hc_inject_gate_exact(n, w)
++    warm_o = hc_combine_apply_exact(y, r, warm_g, HC_COUNT, hs)
++    want0 = hc_combine(yc, rc, nc, w, HC_COUNT, hs)
++    assert torch.equal(warm_o.view(torch.int16), want0.view(torch.int16))
++    graph = torch.cuda.CUDAGraph()
++    with torch.cuda.graph(graph):
++        gates = hc_inject_gate_exact(nc, w)
++        out = hc_combine_apply_exact(yc, rc, gates, HC_COUNT, hs)
++    for seed in (11, 13):
++        torch.manual_seed(seed)
++        yc.normal_()
++        rc.normal_()
++        nc.normal_()
++        want = hc_combine(yc, rc, nc, w, HC_COUNT, hs)
++        graph.replay()
++        torch.cuda.synchronize()
++        assert torch.equal(out.view(torch.int16), want.view(torch.int16))
++
++
++@pytest.mark.skipif(
++    not torch.cuda.is_available() or torch.version.hip is not None,
++    reason="CUDA-only early gate JIT kernel",
++)
++def test_gated_residual_early_gate_integration():
++    from sglang.srt.layers.hyperconnection import (
++        GatedResidual,
++        GroupedGemmaRMSNorm,
++        HyperConnectionConfig,
++        _EarlyExactGate,
++    )
++
++    hs = 2048
++    cfg = HyperConnectionConfig(
++        hc_count=HC_COUNT,
++        hidden_size=hs,
++        params_dtype=torch.bfloat16,
++        hc_per_branch_norm=True,
++    )
++    hc = GatedResidual(cfg).cuda().to(torch.bfloat16)
++    next_norm = (
++        GroupedGemmaRMSNorm(HC_COUNT * hs, group_size=hs).cuda().to(torch.bfloat16)
++    )
++
++    # M=32 stays below the M>32 threshold (no _EarlyExactGate).
++    x32 = torch.randn(32, HC_COUNT * hs, dtype=torch.bfloat16, device="cuda")
++    _, res32 = hc.mix(x32)
++    assert not isinstance(res32[2], _EarlyExactGate)
++
++    # M=33 activates _EarlyExactGate and matches hc_combine bit-for-bit across
++    # combine(), combine_and_normalize(), non-contiguous block_output, and 3D views.
++    x33 = torch.randn(33, HC_COUNT * hs, dtype=torch.bfloat16, device="cuda")
++    x33_normed = hc.hc_norm(x33)
++    _, res33 = hc.mix(x33)
++    assert isinstance(res33[2], _EarlyExactGate)
++
++    y33 = torch.randn(33, hs, dtype=torch.bfloat16, device="cuda")
++    want33 = hc_combine(
++        y33, x33, x33_normed, hc.block_inject_weight.weight, HC_COUNT, hs
++    )
++    got33 = hc.combine(y33, res33)
++    assert torch.equal(got33.view(torch.int16), want33.view(torch.int16))
++
++    got33_cn, prep = hc.combine_and_normalize(y33, res33, next_norm)
++    assert prep is None
++    assert torch.equal(got33_cn.view(torch.int16), want33.view(torch.int16))
++
++    # Non-contiguous block_output retains exact CUDA parity.
++    y33_nc = y33.t().contiguous().t()
++    assert not y33_nc.is_contiguous()
++    got33_nc = hc.combine(y33_nc, res33)
++    assert torch.equal(got33_nc.view(torch.int16), want33.view(torch.int16))
++
++    # 3D view [33, 1, H] flattens cleanly without broadcast corruption.
++    res33_3d = (res33[0].unsqueeze(1), res33[1].unsqueeze(1), res33[2])
++    got33_3d = hc.combine(y33.unsqueeze(1), res33_3d)
++    assert got33_3d.shape == (33, 1, HC_COUNT * hs)
++    assert torch.equal(got33_3d.squeeze(1).view(torch.int16), want33.view(torch.int16))
++
++    # Empty TP shard (M=0) returns empty residual cleanly.
++    empty_gate = res33[2].tensor_split(40)[-1]
++    empty_r = x33[:0]
++    empty_y = y33[:0]
++    out_empty = hc.combine(empty_y, (empty_r, empty_r, empty_gate))
++    assert out_empty.shape == (0, HC_COUNT * hs)
++    assert out_empty.dtype == torch.bfloat16
++
++    # Under torch.compile, skip early-gate capture cleanly.
++    from unittest.mock import patch
++
++    with patch("torch.compiler.is_compiling", return_value=True):
++        _, res_compiled = hc.mix(x33)
++    assert not isinstance(res_compiled[2], _EarlyExactGate)
++
++
+ if __name__ == "__main__":
+     import sys
+ 
+-- 
+2.56.1
+

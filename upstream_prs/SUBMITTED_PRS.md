@@ -1,0 +1,21 @@
+# Submitted Upstream PRs & Follow-Up Offers (`sgl-project/sglang`)
+
+All upstream contributions were submitted on **2026-12-16** from fork [`blankhoney/sglang`](https://github.com/blankhoney/sglang) against `sgl-project/sglang` `main` (`8457f1b3bd02e32b6ff41371c77c70a63e3d1855`). Every patch passed `ruff check`, `ruff format --check`, clean-worktree `git apply --check`, and live NVIDIA RTX PRO 6000 Blackwell (SM120) `pytest` (`229 passed, 0 failed` total across all 7 patches) with bit-exact parity (`KL = 0.000000`).
+
+## Open Upstream Pull Requests (`sgl-project/sglang` `main`)
+
+| Local Patch | Upstream PR | Branch (`blankhoney/sglang`) | Scope & Files | Verification (`pytest` on SM120) | Summary |
+|---|---|---|---|---|---|
+| **PR 06** ([`pr06_sglang_qsa_bound_graph_row_metadata/`](pr06_sglang_qsa_bound_graph_row_metadata/PR_DRAFT.md)) | [sgl-project/sglang#58711](https://github.com/sgl-project/sglang/pull/58711) | `perf/qsa-bound-graph-row-metadata` | 2 files (`+157/-15`) | `test_qsa.py -k "graph_metadata or draft_metadata"` -> `14 passed` (`9.09s`) | Bounds QSA CUDA-graph page-table copies to active pages with adaptive `_page_grid` (`67,584 -> 2,112` CTAs, `0.922 -> <0.05 ms/step`, zero `b=1` long-context regression) |
+| **PR 07** ([`pr07_sglang_bf16_graph_logits_buffer/`](pr07_sglang_bf16_graph_logits_buffer/PR_DRAFT.md)) | [sgl-project/sglang#58714](https://github.com/sgl-project/sglang/pull/58714) | `perf/bf16-graph-logits-buffer` | 11 files (`+486/-20`) | `test_bf16_graph_logits_buffer.py` -> `7 passed` (`6.55s`) | Opt-in `SGLANG_OPT_BF16_GRAPH_LOGITS_BUFFER=1` (`Envs`) native BF16 `GraphSharedOutput` with lazy FP32 promotion (`+500.3 tok/s`, `-2.0 GiB` VRAM, `KL = 0.000000`) |
+| **PR 09** ([`pr09_sglang_hc_early_gate_exact/`](pr09_sglang_hc_early_gate_exact/PR_DRAFT.md)) | [sgl-project/sglang#58716](https://github.com/sgl-project/sglang/pull/58716) | `perf/hc-early-gate-exact` | 4 files (`+474/-4`) | `test_hc_combine.py` -> `25 passed` (`28.64s`) | Precomputes bit-exact FP32 HC inject gates L2-hot in `mix()` and applies barrier-free after sublayer (`0` bit diffs, `-1.84 ms/step`, `+309.8 tok/s` @ `B=896`) |
+| **PR 02** ([`pr02_sglang_sm120_rtx_pro_6000_triton_moe_configs/`](pr02_sglang_sm120_rtx_pro_6000_triton_moe_configs/PR_DRAFT.md)) | [sgl-project/sglang#58717](https://github.com/sgl-project/sglang/pull/58717) | `perf/sm120-rtx-pro-6000-triton-3-9-moe-configs` | 2 files (`+276/-0`, pure JSON) | `test_sm120_triton_moe_configs.py` -> PASS (`M=16..4096`) | Tuned separate `up`/`_down` `triton_3_9_0` FP8 block-128 MoE JSON configs for `NVIDIA_RTX_PRO_6000_Blackwell_Server_Edition` (`E=256, N=512`, `68.6%–84.6%` STREAM BW) |
+
+## Verified Follow-Up Patches Offered on Open Dependent Upstream PRs
+
+Because their upstream base PRs were still open at submission time, these patches are staged cleanly in this directory and offered via follow-up comments rather than opening unmergeable PRs against `main`:
+
+| Local Patch | Upstream Base PR | Follow-Up Comment | Verification (`pytest` on SM120) | Summary |
+|---|---|---|---|---|
+| **PR 01 + PR 01b** ([`pr01_.../`](pr01_sglang_qsa_fp4_high_batch_single_pass/PR_DRAFT.md), [`pr01b_.../`](pr01b_sglang_qsa_fp4_per_tile_row_packing/PR_DRAFT.md)) | [sgl-project/sglang#58344](https://github.com/sgl-project/sglang/pull/58344) (`OPEN`) | [Comment on #58344](https://github.com/sgl-project/sglang/pull/58344#issuecomment-7764451495) | `test_qsa_fp4_sparse_decode.py` -> `31 passed` (`30.92s`) | Adaptive split-K (`6 * num_sms`) + zero-scratch single-pass (`1.47x–4.31x`, `-1,116 MB/L` scratch) and per-tile exact multi-row KV sharing `PACK in {2,3,4}` (`2.55x–8.85x`, `+23.9%` E2E, `KL = 0.000000`) |
+| **PR 08** ([`pr08_sglang_gdn_lazy_conv_commit/`](pr08_sglang_gdn_lazy_conv_commit/PR_DRAFT.md)) | [sgl-project/sglang#55489](https://github.com/sgl-project/sglang/pull/55489) (`OPEN`) | [Comment on #55489](https://github.com/sgl-project/sglang/pull/55489#issuecomment-7764452980) | `test_gdn_verify_conv_cuda.py` + `test_gdn_prefill_backend_policy.py` + replayssm commit tests -> `152 passed, 92 subtests passed` (`46.28s`) | `kS = 3` CUDA verify conv (`(3, 4, 8)`) + opt-in `SGLANG_GDN_LAZY_CONV_COMMIT=1` (`Envs`) deferred conv commit (`-2.98 ms/step` isolated, `+455.0 tok/s`, `KL = 0.000000`, `24/24` canaries PASS) |

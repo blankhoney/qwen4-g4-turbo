@@ -1,0 +1,80 @@
+{
+  "device": "NVIDIA_RTX_PRO_6000_Blackwell_Server_Edition",
+  "engine": "sglang",
+  "dtype": "fp8_w8a8",
+  "elapsed_s": 174.4,
+  "stats": {
+    "16": {
+      "best_us": 382.98,
+      "seed0_us": 402.43,
+      "speedup_vs_seed0": 1.051,
+      "unique_evals": 37
+    },
+    "24": {
+      "best_us": 447.49,
+      "seed0_us": 463.87,
+      "speedup_vs_seed0": 1.037,
+      "unique_evals": 32
+    },
+    "32": {
+      "best_us": 515.07,
+      "seed0_us": 533.5,
+      "speedup_vs_seed0": 1.036,
+      "unique_evals": 36
+    },
+    "48": {
+      "best_us": 584.7,
+      "seed0_us": 603.14,
+      "speedup_vs_seed0": 1.032,
+      "unique_evals": 37
+    },
+    "64": {
+      "best_us": 628.74,
+      "seed0_us": 644.1,
+      "speedup_vs_seed0": 1.024,
+      "unique_evals": 36
+    },
+    "96": {
+      "best_us": 690.14,
+      "seed0_us": 708.61,
+      "speedup_vs_seed0": 1.027,
+      "unique_evals": 36
+    },
+    "128": {
+      "best_us": 698.34,
+      "seed0_us": 718.85,
+      "speedup_vs_seed0": 1.029,
+      "unique_evals": 35
+    },
+    "256": {
+      "best_us": 727.01,
+      "seed0_us": 740.32,
+      "speedup_vs_seed0": 1.018,
+      "unique_evals": 38
+    },
+    "512": {
+      "best_us": 736.22,
+      "seed0_us": 750.56,
+      "speedup_vs_seed0": 1.019,
+      "unique_evals": 34
+    },
+    "1024": {
+      "best_us": 770.02,
+      "seed0_us": 777.18,
+      "speedup_vs_seed0": 1.009,
+      "unique_evals": 36
+    },
+    "2048": {
+      "best_us": 831.46,
+      "seed0_us": 838.62,
+      "speedup_vs_seed0": 1.009,
+      "unique_evals": 38
+    },
+    "4096": {
+      "best_us": 1000.45,
+      "seed0_us": 993.28,
+      "speedup_vs_seed0": 0.993,
+      "unique_evals": 39
+    }
+  }
+}
