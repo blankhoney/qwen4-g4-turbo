@@ -138,10 +138,14 @@ OWNED_ALLOCATION=false
 cleanup_on_failure() {
   local rc=$?
   if [[ "${rc}" -ne 0 && "${OWNED_ALLOCATION}" == "true" ]]; then
-    log_warn "Deployment failed (rc=${rc}); stopping newly allocated session '${SESSION_NAME}' to prevent billing leak..."
-    stop_kernel_keepalive "${SESSION_NAME}" >/dev/null 2>&1 || true
-    stop_local_tunnel "${SESSION_NAME}" >/dev/null 2>&1 || true
-    colab stop -s "${SESSION_NAME}" >/dev/null 2>&1 || true
+    if [[ -n "${ALLOCATED_GPU_ARCH}" ]]; then
+      log_warn "Deployment failed (rc=${rc}), but verified ${ALLOCATED_GPU_ARCH} session '${SESSION_NAME}' is KEPT ALIVE so you can resume with --reuse-session (or stop billing via ${SCRIPT_DIR}/stop.sh -s ${SESSION_NAME})."
+    else
+      log_warn "Deployment failed before GPU verification (rc=${rc}); stopping unverified session '${SESSION_NAME}'..."
+      stop_kernel_keepalive "${SESSION_NAME}" >/dev/null 2>&1 || true
+      stop_local_tunnel "${SESSION_NAME}" >/dev/null 2>&1 || true
+      colab stop -s "${SESSION_NAME}" >/dev/null 2>&1 || true
+    fi
   fi
 }
 trap cleanup_on_failure EXIT

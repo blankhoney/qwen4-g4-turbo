@@ -276,8 +276,9 @@ start_local_tunnel() {
   local sup_pid=$!
   printf '%s\n' "${sup_pid}" > "${pid_file}"
 
-  # Wait up to 25s for the ControlMaster socket to become live; fail cleanly on timeout.
-  for _ in $(seq 1 25); do
+  # Wait up to 90s for the ControlMaster socket to become live (fresh G4 VMs need 15-45s
+  # to bootstrap sshd + tunnel WebSocket on first connect).
+  for _ in $(seq 1 90); do
     if [[ -S "${ctl_sock}" ]] && ssh -S "${ctl_sock}" -O check root@colab >/dev/null 2>&1; then
       log_info "Tunnel ControlMaster READY (PID ${sup_pid}, ctl: ${ctl_sock}, log: ${log_file})."
       return 0
