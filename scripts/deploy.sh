@@ -330,7 +330,7 @@ install_remote_stack() {
   fi
   log_info "=== Step 3/6: Installing SGLang + PR #58344 + PR #56441 + SM120 kernels via configs/install_sglang_env.sh ==="
   remote_exec_ssh "${SESSION_NAME}" \
-    "chmod +x ${REMOTE_ROOT}/configs/install_sglang_env.sh && REPO_DIR='${REMOTE_ROOT}' HF_XET_HIGH_PERFORMANCE=1 bash ${REMOTE_ROOT}/configs/install_sglang_env.sh"
+    "chmod +x ${REMOTE_ROOT}/configs/install_sglang_env.sh && MAX_JOBS='${MAX_JOBS:-8}' REPO_DIR='${REMOTE_ROOT}' HF_XET_HIGH_PERFORMANCE=1 bash ${REMOTE_ROOT}/configs/install_sglang_env.sh"
 }
 
 launch_remote_server() {
@@ -338,7 +338,7 @@ launch_remote_server() {
   log_info "Weights download directly on Colab via HF_XET_HIGH_PERFORMANCE=1 (never to local machine)."
 
   remote_exec_ssh "${SESSION_NAME}" \
-    "REMOTE_ROOT='${REMOTE_ROOT}' PROFILE='${PROFILE}' GPU_ARCH='${ALLOCATED_GPU_ARCH}' REMOTE_PORT='${REMOTE_PORT}' SERVER_LOG='${SERVER_LOG}' SERVER_PID_FILE='${SERVER_PID_FILE}' SGLANG_TORCH_PROFILER_DIR='${SGLANG_TORCH_PROFILER_DIR:-}' /opt/sglang-venv/bin/python - <<'PYEOF'
+    "REMOTE_ROOT='${REMOTE_ROOT}' PROFILE='${PROFILE}' GPU_ARCH='${ALLOCATED_GPU_ARCH}' REMOTE_PORT='${REMOTE_PORT}' SERVER_LOG='${SERVER_LOG}' SERVER_PID_FILE='${SERVER_PID_FILE}' SGLANG_TORCH_PROFILER_DIR='${SGLANG_TORCH_PROFILER_DIR:-}' SGLANG_ADMIN_API_KEY='${SGLANG_ADMIN_API_KEY:-}' MAX_JOBS='${MAX_JOBS:-8}' /opt/sglang-venv/bin/python - <<'PYEOF'
 import json, os, shlex, signal, subprocess, time
 
 remote_root = os.environ['REMOTE_ROOT']
@@ -393,10 +393,13 @@ else:
     flags = list(prof.get('flags', []))
 
 env_map['HF_XET_HIGH_PERFORMANCE'] = '1'
+env_map['MAX_JOBS'] = os.environ.get('MAX_JOBS', '8')
 env_map['QWEN4_TURBO_KERNELS_DIR'] = os.path.join(remote_root, 'kernels')
 if os.environ.get('SGLANG_TORCH_PROFILER_DIR'):
     os.makedirs(os.environ['SGLANG_TORCH_PROFILER_DIR'], exist_ok=True)
     env_map['SGLANG_TORCH_PROFILER_DIR'] = os.environ['SGLANG_TORCH_PROFILER_DIR']
+if os.environ.get('SGLANG_ADMIN_API_KEY') and '--admin-api-key' not in flags:
+    flags.extend(['--admin-api-key', os.environ['SGLANG_ADMIN_API_KEY']])
 if '--port' in flags:
     flags[flags.index('--port') + 1] = str(remote_port)
 else:
