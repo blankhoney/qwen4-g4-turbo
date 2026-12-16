@@ -588,15 +588,28 @@ def run_once(tag, prompt, max_tokens=256):
     print(f"[{tag}] tokens={toks} | TTFT={ttft_ms:.1f} ms | decode={tok_s:.1f} tok/s")
     return toks, tok_s, "".join(text_parts)
 
-run_once("warmup", "Reply with the word READY.", max_tokens=16)
-toks, tok_s, text = run_once(
-    "measured",
-    f"Prove step by step that the sum of the first n positive odd integers equals n^2, then show the closed form for n=12345. (nonce={int(time.time())})",
-    max_tokens=320,
-)
-assert toks >= 32, f"Too few tokens returned: {toks}"
-print("Preview:", text[:160].replace("\n", " "))
-print("SMOKE_TEST_PASSED")
+# Retry up to 3 times on transient SSH tunnel WebSocket recycles (Colab recycles SSH every ~20m).
+last_err = None
+for attempt in range(1, 4):
+    try:
+        run_once("warmup", "Reply with the word READY.", max_tokens=16)
+        toks, tok_s, text = run_once(
+            "measured",
+            f"Prove step by step that the sum of the first n positive odd integers equals n^2, then show the closed form for n=12345. (nonce={int(time.time())})",
+            max_tokens=320,
+        )
+        assert toks >= 32, f"Too few tokens returned: {toks}"
+        print("Preview:", text[:160].replace("\n", " "))
+        print("SMOKE_TEST_PASSED")
+        last_err = None
+        break
+    except Exception as exc:
+        last_err = exc
+        if attempt < 3:
+            print(f"[retry {attempt}/3] Transient tunnel/smoke error ({exc}); waiting 10s for tunnel reconnect...", flush=True)
+            time.sleep(10)
+if last_err is not None:
+    raise last_err
 PYEOF
 }
 
@@ -606,8 +619,9 @@ install_remote_stack
 launch_remote_server
 start_kernel_keepalive "${SESSION_NAME}" || true
 wait_for_api_ready
-run_smoke_test
+# API is confirmed live on the remote GPU; never auto-destroy a healthy server on a flaky local smoke check.
 OWNED_ALLOCATION=false
+run_smoke_test
 
 log_info "==================================================================="
 log_info "1-CLICK DEPLOYMENT COMPLETE!"
