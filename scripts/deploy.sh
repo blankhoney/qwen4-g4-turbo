@@ -452,7 +452,8 @@ if vram_gib < 90.0:
     if cur_mem is not None and float(cur_mem) > 0.80:
         _set_flag(flags, '--mem-fraction-static', '0.80')
 
-print(f'Hardware dispatch: SM{sm[0]}{sm[1]} ({vram_gib:.1f} GiB) | sm120_extras={sm == (12, 0)} | kv={_get_flag(flags, "--kv-cache-dtype")}', flush=True)
+kv_dtype = _get_flag(flags, '--kv-cache-dtype')
+print(f'Hardware dispatch: SM{sm[0]}{sm[1]} ({vram_gib:.1f} GiB) | sm120_extras={sm == (12, 0)} | kv={kv_dtype}', flush=True)
 
 proc_env = os.environ.copy()
 proc_env.update({k: str(v) for k, v in env_map.items()})
