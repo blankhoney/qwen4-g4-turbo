@@ -1,26 +1,22 @@
-From 98cf3f03f70b212b889f0e7f949c9cc80d6b94e5 Mon Sep 17 00:00:00 2001
+From e127086e5f3093d645bc7457e9ffc1bc9704c2b9 Mon Sep 17 00:00:00 2001
 From: Blankhoney <52504143+blankhoney@users.noreply.github.com>
-Date: Wed, 16 Dec 2026 06:23:15 +0000
-Subject: [PATCH] [Perf][NVIDIA] moe: Add Triton 3.9.0 FP8 block-128 MoE
+Date: Wed, 16 Dec 2026 11:23:27 +0000
+Subject: [PATCH] [Perf] [NVIDIA] moe: Add Triton 3.9.0 FP8 block-128 MoE
  configs for RTX PRO 6000 Blackwell Server Edition (E=256, N=512)
 
-Adds tuned separate up and _down FP8 block-[128, 128] Triton 3.9.0 MoE configs
-covering M=16..4096 for NVIDIA_RTX_PRO_6000_Blackwell_Server_Edition (SM120),
-achieving 68.6%-84.6% of live GDDR7 STREAM bandwidth across M=32..2560 with no
-runtime code changes.
 ---
- ...dtype=fp8_w8a8,block_shape=[128, 128].json | 138 ++++++++++++++++++
- ...=fp8_w8a8,block_shape=[128, 128]_down.json | 138 ++++++++++++++++++
- 2 files changed, 276 insertions(+)
+ ...dtype=fp8_w8a8,block_shape=[128, 128].json | 154 ++++++++++++++++++
+ ...=fp8_w8a8,block_shape=[128, 128]_down.json | 154 ++++++++++++++++++
+ 2 files changed, 308 insertions(+)
  create mode 100644 python/sglang/srt/layers/moe/moe_runner/triton_utils/configs/triton_3_9_0/E=256,N=512,device_name=NVIDIA_RTX_PRO_6000_Blackwell_Server_Edition,dtype=fp8_w8a8,block_shape=[128, 128].json
  create mode 100644 python/sglang/srt/layers/moe/moe_runner/triton_utils/configs/triton_3_9_0/E=256,N=512,device_name=NVIDIA_RTX_PRO_6000_Blackwell_Server_Edition,dtype=fp8_w8a8,block_shape=[128, 128]_down.json
 
 diff --git a/python/sglang/srt/layers/moe/moe_runner/triton_utils/configs/triton_3_9_0/E=256,N=512,device_name=NVIDIA_RTX_PRO_6000_Blackwell_Server_Edition,dtype=fp8_w8a8,block_shape=[128, 128].json b/python/sglang/srt/layers/moe/moe_runner/triton_utils/configs/triton_3_9_0/E=256,N=512,device_name=NVIDIA_RTX_PRO_6000_Blackwell_Server_Edition,dtype=fp8_w8a8,block_shape=[128, 128].json
 new file mode 100644
-index 00000000..d6b31595
+index 00000000..e3d48de2
 --- /dev/null
 +++ b/python/sglang/srt/layers/moe/moe_runner/triton_utils/configs/triton_3_9_0/E=256,N=512,device_name=NVIDIA_RTX_PRO_6000_Blackwell_Server_Edition,dtype=fp8_w8a8,block_shape=[128, 128].json	
-@@ -0,0 +1,138 @@
+@@ -0,0 +1,154 @@
 +{
 +  "16": {
 +    "BLOCK_SIZE_M": 16,
@@ -157,14 +153,30 @@ index 00000000..d6b31595
 +    "GROUP_SIZE_M": 4,
 +    "num_warps": 4,
 +    "num_stages": 3
++  },
++  "8192": {
++    "BLOCK_SIZE_M": 64,
++    "BLOCK_SIZE_N": 128,
++    "BLOCK_SIZE_K": 128,
++    "GROUP_SIZE_M": 8,
++    "num_warps": 4,
++    "num_stages": 3
++  },
++  "16384": {
++    "BLOCK_SIZE_M": 64,
++    "BLOCK_SIZE_N": 128,
++    "BLOCK_SIZE_K": 128,
++    "GROUP_SIZE_M": 8,
++    "num_warps": 4,
++    "num_stages": 2
 +  }
 +}
 diff --git a/python/sglang/srt/layers/moe/moe_runner/triton_utils/configs/triton_3_9_0/E=256,N=512,device_name=NVIDIA_RTX_PRO_6000_Blackwell_Server_Edition,dtype=fp8_w8a8,block_shape=[128, 128]_down.json b/python/sglang/srt/layers/moe/moe_runner/triton_utils/configs/triton_3_9_0/E=256,N=512,device_name=NVIDIA_RTX_PRO_6000_Blackwell_Server_Edition,dtype=fp8_w8a8,block_shape=[128, 128]_down.json
 new file mode 100644
-index 00000000..2663dc22
+index 00000000..9a407320
 --- /dev/null
 +++ b/python/sglang/srt/layers/moe/moe_runner/triton_utils/configs/triton_3_9_0/E=256,N=512,device_name=NVIDIA_RTX_PRO_6000_Blackwell_Server_Edition,dtype=fp8_w8a8,block_shape=[128, 128]_down.json	
-@@ -0,0 +1,138 @@
+@@ -0,0 +1,154 @@
 +{
 +  "16": {
 +    "BLOCK_SIZE_M": 16,
@@ -299,6 +311,22 @@ index 00000000..2663dc22
 +    "BLOCK_SIZE_N": 128,
 +    "BLOCK_SIZE_K": 128,
 +    "GROUP_SIZE_M": 4,
++    "num_warps": 4,
++    "num_stages": 3
++  },
++  "8192": {
++    "BLOCK_SIZE_M": 64,
++    "BLOCK_SIZE_N": 128,
++    "BLOCK_SIZE_K": 128,
++    "GROUP_SIZE_M": 32,
++    "num_warps": 4,
++    "num_stages": 3
++  },
++  "16384": {
++    "BLOCK_SIZE_M": 64,
++    "BLOCK_SIZE_N": 128,
++    "BLOCK_SIZE_K": 128,
++    "GROUP_SIZE_M": 16,
 +    "num_warps": 4,
 +    "num_stages": 3
 +  }

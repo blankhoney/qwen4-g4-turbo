@@ -1,0 +1,1789 @@
+diff --git a/python/sglang/kernels/jit/csrc/attention/sparse_gqa_prefill_sm120.cuh b/python/sglang/kernels/jit/csrc/attention/sparse_gqa_prefill_sm120.cuh
+index 048bf5a3..0bf87689 100644
+--- a/python/sglang/kernels/jit/csrc/attention/sparse_gqa_prefill_sm120.cuh
++++ b/python/sglang/kernels/jit/csrc/attention/sparse_gqa_prefill_sm120.cuh
+@@ -50,10 +50,13 @@ struct Params {
+   const uint8_t* v;           // [rows, 2, 256]
+   __nv_bfloat16* out;         // [rows, 16, 256]
+   const int32_t* indices;     // [rows, topk], positions inside the row's sequence
+-  const int64_t* cu_seqlens;  // [sequences + 1]
++  const int64_t* cu_seqlens;    // [sequences + 1] query offsets
++  const int64_t* cu_seqlens_k;  // [sequences + 1] key/value offsets
++  const int32_t* kv_lens;       // [sequences] logical kv length (nullptr on fresh)
+   float scale;
+   int32_t topk;
+   int64_t rows;
++  int64_t k_rows;
+ };
+ 
+ __device__ __forceinline__ float bf16_bits_to_float(uint32_t bits) {
+@@ -124,11 +127,15 @@ __global__ void __launch_bounds__(32 * kWarps, kMinBlocks) sparse_gqa_prefill_ke
+   const int64_t sequence_start = p.cu_seqlens[sequence];
+   const int64_t sequence_end = p.cu_seqlens[sequence + 1];
+   if (sequence_start < 0 || sequence_start > sequence_end || sequence_end > p.rows) return;
+-  const int64_t sequence_length = sequence_end - sequence_start;
+-  if (query_row >= sequence_length) return;
++  const int64_t q_length = sequence_end - sequence_start;
++  if (query_row >= q_length) return;
+   const int64_t query = sequence_start + query_row;
++  const int64_t k_start = p.cu_seqlens_k[sequence];
++  const int64_t sequence_length = p.kv_lens != nullptr ? static_cast<int64_t>(p.kv_lens[sequence]) : q_length;
++  if (k_start < 0 || sequence_length < 0 || k_start + sequence_length > p.k_rows) return;
+ 
+-  const int row_topk = min(p.topk, query_row + 1);
++  const int64_t visible = static_cast<int64_t>(query_row) + sequence_length - q_length + 1;
++  const int row_topk = visible <= 0 ? 0 : (visible < p.topk ? static_cast<int>(visible) : p.topk);
+   const int row_limit = min(p.topk, (row_topk + kBlock - 1) / kBlock * kBlock);
+   const int blocks = (row_limit + kBlock - 1) / kBlock;
+   const int slices = blocks * 2 * kSlices;
+@@ -153,8 +160,8 @@ __global__ void __launch_bounds__(32 * kWarps, kMinBlocks) sparse_gqa_prefill_ke
+ 
+   const int token_group = lane >> 3;
+   const int copy_chunk = lane & 7;
+-  const uint8_t* const k_rows = p.k + (sequence_start * kKvHeads + group) * (kDim * 2);
+-  const uint8_t* const v_rows = p.v + (sequence_start * kKvHeads + group) * (kDim * 2);
++  const uint8_t* const k_rows = p.k + (k_start * kKvHeads + group) * (kDim * 2);
++  const uint8_t* const v_rows = p.v + (k_start * kKvHeads + group) * (kDim * 2);
+   const int32_t* const index_row = p.indices + query * p.topk;
+   const uint32_t ring = static_cast<uint32_t>(__cvta_generic_to_shared(ring_storage)) + warp * (kRing * kSlotBytes);
+   int token[4] = {-1, -1, -1, -1};
+@@ -370,9 +377,12 @@ run(tvm::ffi::TensorView q,
+       .out = static_cast<__nv_bfloat16*>(out.data_ptr()),
+       .indices = static_cast<const int32_t*>(indices.data_ptr()),
+       .cu_seqlens = static_cast<const int64_t*>(cu_seqlens.data_ptr()),
++      .cu_seqlens_k = static_cast<const int64_t*>(cu_seqlens.data_ptr()),
++      .kv_lens = nullptr,
+       .scale = static_cast<float>(scale),
+       .topk = static_cast<int32_t>(indices.size(1)),
+       .rows = rows.unwrap(),
++      .k_rows = rows.unwrap(),
+   };
+   host::LaunchKernel(
+       dim3(static_cast<unsigned>((max_seqlen + kWarps - 1) / kWarps), static_cast<unsigned>(sequences * kKvHeads)),
+@@ -381,4 +391,84 @@ run(tvm::ffi::TensorView q,
+       .enable_pdl(false)(sparse_gqa_prefill_kernel<kMinBlocks, kAhead, kCacheL1, kWarps>, params);
+ }
+ 
++template <int kMinBlocks, int kAhead, bool kCacheL1, int kWarps>
++inline void
++run_chunked(
++    tvm::ffi::TensorView q,
++    tvm::ffi::TensorView k,
++    tvm::ffi::TensorView v,
++    tvm::ffi::TensorView out,
++    tvm::ffi::TensorView indices,
++    tvm::ffi::TensorView cu_seqlens_q,
++    tvm::ffi::TensorView cu_seqlens_k,
++    tvm::ffi::TensorView kv_lens,
++    double scale,
++    int64_t max_q) {
++  using host::RuntimeCheck;
++  using host::TensorMatcher;
++  host::SymbolicSize rows{"rows"}, k_rows{"k_rows"};
++  host::SymbolicDevice device;
++  device.set_options<kDLCUDA>();
++  TensorMatcher({rows, kQueryHeads, kDim})
++      .with_dtype<__nv_bfloat16>()
++      .with_device(device)
++      .ensure_alignment(4)
++      .verify(q);
++  TensorMatcher({rows, kQueryHeads, kDim})
++      .with_dtype<__nv_bfloat16>()
++      .with_device(device)
++      .ensure_alignment(alignof(__nv_bfloat16))
++      .verify(out);
++  TensorMatcher({k_rows, kKvHeads, kDim})
++      .with_dtype<__nv_bfloat16>()
++      .with_device(device)
++      .ensure_alignment(16)
++      .verify(k)
++      .verify(v);
++  TensorMatcher({rows, -1})
++      .with_dtype<int32_t>()
++      .with_device(device)
++      .ensure_alignment(alignof(int32_t))
++      .verify(indices);
++  TensorMatcher({-1})
++      .with_dtype<int64_t>()
++      .with_device(device)
++      .ensure_alignment(alignof(int64_t))
++      .verify(cu_seqlens_q);
++  const int64_t sequences = cu_seqlens_q.size(0) - 1;
++  RuntimeCheck(sequences > 0 && sequences <= 65535 / kKvHeads, "Unsupported sparse GQA batch size");
++  TensorMatcher({sequences + 1})
++      .with_dtype<int64_t>()
++      .with_device(device)
++      .ensure_alignment(alignof(int64_t))
++      .verify(cu_seqlens_k);
++  TensorMatcher({sequences})
++      .with_dtype<int32_t>()
++      .with_device(device)
++      .ensure_alignment(alignof(int32_t))
++      .verify(kv_lens);
++  if (rows.unwrap() == 0) return;
++  RuntimeCheck(max_q > 0 && max_q <= (1 << 20), "Unsupported sparse GQA max_q");
++  RuntimeCheck(indices.size(1) > 0 && indices.size(1) <= std::numeric_limits<int32_t>::max(), "Invalid topk");
++  const Params params{
++      .q = static_cast<const __nv_bfloat16*>(q.data_ptr()),
++      .k = static_cast<const uint8_t*>(k.data_ptr()),
++      .v = static_cast<const uint8_t*>(v.data_ptr()),
++      .out = static_cast<__nv_bfloat16*>(out.data_ptr()),
++      .indices = static_cast<const int32_t*>(indices.data_ptr()),
++      .cu_seqlens = static_cast<const int64_t*>(cu_seqlens_q.data_ptr()),
++      .cu_seqlens_k = static_cast<const int64_t*>(cu_seqlens_k.data_ptr()),
++      .kv_lens = static_cast<const int32_t*>(kv_lens.data_ptr()),
++      .scale = static_cast<float>(scale),
++      .topk = static_cast<int32_t>(indices.size(1)),
++      .rows = rows.unwrap(),
++      .k_rows = k_rows.unwrap(),
++  };
++  host::LaunchKernel(
++      dim3(static_cast<unsigned>((max_q + kWarps - 1) / kWarps), static_cast<unsigned>(sequences * kKvHeads)),
++      dim3(32 * kWarps),
++      q.device())
++      .enable_pdl(false)(sparse_gqa_prefill_kernel<kMinBlocks, kAhead, kCacheL1, kWarps>, params);
++}
++
+ }  // namespace sglang::sparse_gqa_prefill_sm120
+diff --git a/python/sglang/kernels/ops/attention/linear/gdn_replayssm_spec_decode.py b/python/sglang/kernels/ops/attention/linear/gdn_replayssm_spec_decode.py
+index 5b64cb34..eef477f6 100644
+--- a/python/sglang/kernels/ops/attention/linear/gdn_replayssm_spec_decode.py
++++ b/python/sglang/kernels/ops/attention/linear/gdn_replayssm_spec_decode.py
+@@ -218,6 +218,7 @@ def gdn_replayssm_spec_circular_kernel(
+     STRIDE_WP: tl.constexpr = 1,
+     STRIDE_CB: tl.constexpr = 1,
+     STRIDE_FL: tl.constexpr = 1,
++    SKIP_PREFOLD_WIDTH: tl.constexpr = 0,
+ ):
+     i_v = tl.program_id(0)
+     i_n = tl.program_id(1)
+@@ -272,6 +273,10 @@ def gdn_replayssm_spec_circular_kernel(
+     out_mask = mask_s[:, None] & mask_v[None, :]
+ 
+     b_wp_i = b_write_pos.to(tl.int32)
++    if SKIP_PREFOLD_WIDTH > 0 and not IS_FLUSH:
++        PREFOLD_THRESH: tl.constexpr = MAX_CACHE_LEN - 2 * SKIP_PREFOLD_WIDTH + 1
++        if (b_wp_i >= PREFOLD_THRESH) & (b_wp_i + SKIP_PREFOLD_WIDTH <= MAX_CACHE_LEN):
++            return
+     cache_valid = o_c < b_write_pos
+     # A row folded at its last commit has no committed history to replay; its
+     # history terms would add exact zeros, so they are skipped.
+@@ -991,6 +996,345 @@ def _compact_commit_tile(
+     tl.store(dst, combined.to(dst.dtype.element_ty), mask=mask_v[:, None])
+ 
+ 
++@triton.jit
++def _prepare_prefold_rows(
++    h, d, k, g, dr, kr, slots, units, wp, base, flags, fold_rows, fold_count,
++    ss: tl.constexpr, su: tl.constexpr, sw: tl.constexpr, sb: tl.constexpr, sf: tl.constexpr,
++    hl: tl.constexpr, hs: tl.constexpr, dl: tl.constexpr, ds: tl.constexpr,
++    kl: tl.constexpr, ks: tl.constexpr, gl: tl.constexpr, gs: tl.constexpr,
++    drl: tl.constexpr, drs: tl.constexpr, krl: tl.constexpr, krs: tl.constexpr,
++    N: tl.constexpr, H: tl.constexpr, HV: tl.constexpr, V: tl.constexpr, K: tl.constexpr,
++    L: tl.constexpr, LIMIT: tl.constexpr, PREFOLD_THRESH: tl.constexpr, NULL_BLOCK_ID: tl.constexpr,
++):
++    i = tl.program_id(0)
++    s = tl.load(slots + i * ss).to(tl.int64)
++    if s <= NULL_BLOCK_ID:
++        return
++    r = tl.load(units + i * su).to(tl.int64)
++    n = tl.load(wp + r * sw)
++    flag = tl.load(flags + r * sf)
++    if (n <= LIMIT) & (flag == 0):
++        if fold_rows is not None:
++            if n >= PREFOLD_THRESH:
++                pos = tl.atomic_add(fold_count, 1)
++                tl.store(fold_rows + pos, i)
++        return
++
++    # Exceptional restore or explicit flush. Retire all layers before verify
++    # can overwrite any of this row's accepted records.
++    b = tl.load(base + r * sb)
++    t = tl.arange(0, L)
++    phys = (b + t) & (L - 1)
++    ok = tl.arange(0, K)
++    NV: tl.constexpr = tl.cdiv(V, 32)
++    for j in range(N * HV * NV):
++        layer = (j // (NV * HV)).to(tl.int64)
++        hv = j // NV % HV
++        head = hv // (HV // H)
++        ov = j % NV * 32 + tl.arange(0, 32)
++        dst = h + layer * hl + s * hs + hv * V * K + ov[:, None] * K + ok[None, :]
++        gates = tl.load(g + layer * gl + r * gs + hv * L + phys, t < n, 0.0)
++        _compact_commit_tile(
++            tl.load(dst, ov[:, None] < V, 0.0), dst, gates, t, n, phys,
++            k + layer * kl + r * ks + head * L * K,
++            kr + layer * krl + r * krs + head * L * K,
++            d + layer * dl + r * ds + hv * L * V,
++            dr + layer * drl + r * drs + hv * L * V,
++            ok, ov, ov < V, K, V, True, False,
++        )
++    tl.store(base + r * sb, (b + n) & (L - 1))
++    tl.store(wp + r * sw, 0)
++    tl.store(flags + r * sf, 0)
++
++
++def prepare_prefold_rows(
++    state, slots, units, wp, base, flags, width, fold_rows=None, fold_count=None, null_block_id=-1,
++):
++    arrays = (state.temporal, state.replayssm_d, state.replayssm_k, state.replayssm_g,
++              state.replayssm_rawv, state.replayssm_rawk)
++    cursors = (slots, units, wp, base, flags)
++    strides = tuple(x.stride(0) for x in cursors) + tuple(
++        n for x in arrays for n in x.stride()[:2]
++    )
++    layers, _, hv, v, k = state.temporal.shape
++    _, _, heads, length, _ = state.replayssm_k.shape
++    collect_fold_rows = fold_rows is not None
++    if collect_fold_rows:
++        assert fold_rows.numel() >= len(slots) and fold_count.numel() == 1
++        fold_count.zero_()  # Captured once, executed on every replay.
++    threshold = length - 2 * width + 1
++    limit = length - width if collect_fold_rows else threshold - 1
++    _prepare_prefold_rows[(len(slots),)](
++        *arrays, *cursors, fold_rows, fold_count, *strides, layers, heads, hv, v, k,
++        length, limit, threshold, null_block_id, num_warps=4, num_stages=1,
++    )
++
++
++@triton.jit
++def _gdn_replayssm_prefold_verify_kernel(
++    q, k, v, a, b, A_log, dt_bias, o, h0, d_cache, k_cache, g_cache, rawv_cache, rawk_cache,
++    query_start_loc, ssm_state_indices, replay_indices, write_pos, cache_base, scale,
++    fold_rows, fold_count,
++    stride_q_t: tl.constexpr, stride_k_t: tl.constexpr, stride_v_t: tl.constexpr,
++    stride_a_t: tl.constexpr, stride_b_t: tl.constexpr, stride_o_t: tl.constexpr,
++    stride_state_slot: tl.constexpr, stride_d_slot: tl.constexpr, stride_k_slot: tl.constexpr,
++    stride_g_slot: tl.constexpr, stride_rawv_slot: tl.constexpr, stride_rawk_slot: tl.constexpr,
++    stride_qsl: tl.constexpr, stride_indices: tl.constexpr, stride_replay_indices: tl.constexpr,
++    STRIDE_WP: tl.constexpr, STRIDE_CB: tl.constexpr,
++    H: tl.constexpr, HV: tl.constexpr, K: tl.constexpr, V: tl.constexpr,
++    BV: tl.constexpr, BS: tl.constexpr, BC: tl.constexpr, NK: tl.constexpr, BKT: tl.constexpr,
++    MAX_CACHE_LEN: tl.constexpr, SOFTPLUS_THRESHOLD: tl.constexpr,
++    USE_QK_L2NORM_IN_KERNEL: tl.constexpr, STORE_D_RESIDUAL: tl.constexpr,
++    STORE_K_RESIDUAL: tl.constexpr, DOT_PRECISION: tl.constexpr,
++):
++    i_v = tl.program_id(0)
++    i_hv = tl.program_id(2)
++    i_h = i_hv // (HV // H)
++    o_v = i_v * BV + tl.arange(0, BV)
++    o_s = tl.arange(0, BS)
++    o_c = tl.arange(0, BC)
++    mask_v = o_v < V
++    n_fold = tl.load(fold_count)
++    for pos in range(tl.program_id(1), n_fold, tl.num_programs(1)):
++        i_n = tl.load(fold_rows + pos)
++        bos = tl.load(query_start_loc + i_n * stride_qsl).to(tl.int64)
++        eos = tl.load(query_start_loc + (i_n + 1) * stride_qsl).to(tl.int64)
++        spec_len = eos - bos  # full window length
++        # Clamp the token index for padding lanes (o_s >= spec_len, which exist when
++        # BS = max(bs_min, npow2(max_spec_len)) > spec_len) so masked loads/stores
++        # never form out-of-bounds token addresses into the packed varlen buffers.
++        # mask_s still zeroes the *values* of those lanes, so this is numerically a
++        # no-op -- it only keeps the computed pointers in-bounds.
++        mask_s = o_s < spec_len
++        o_s_safe = tl.where(mask_s, o_s, 0)
++
++        state_idx = tl.load(ssm_state_indices + i_n * stride_indices).to(tl.int64)
++        replay_idx = tl.load(replay_indices + i_n * stride_replay_indices).to(tl.int64)
++
++        # output pointer (packed): token (bos + o_s), value-head i_hv, dim o_v
++        p_o = o + (bos + o_s_safe[:, None]) * stride_o_t + i_hv * V + o_v[None, :]
++
++        b_write_pos = tl.load(write_pos + replay_idx * STRIDE_WP).to(tl.int64)
++        b_cache_base = tl.load(cache_base + replay_idx * STRIDE_CB).to(tl.int32)
++
++        out_mask = mask_s[:, None] & mask_v[None, :]
++
++        b_wp_i = b_write_pos.to(tl.int32)
++        if USE_QK_L2NORM_IN_KERNEL:
++            qnorm_acc = tl.zeros([BS], dtype=tl.float32)
++            knorm_acc = tl.zeros([BS], dtype=tl.float32)
++            for kk in range(NK):
++                o_kt = kk * BKT + tl.arange(0, BKT)
++                mask_kt = o_kt < K
++                ld = mask_s[:, None] & mask_kt[None, :]
++                qn = tl.load(
++                    q + (bos + o_s_safe[:, None]) * stride_q_t + i_h * K + o_kt[None, :],
++                    mask=ld,
++                    other=0.0,
++                ).to(tl.float32)
++                knn = tl.load(
++                    k + (bos + o_s_safe[:, None]) * stride_k_t + i_h * K + o_kt[None, :],
++                    mask=ld,
++                    other=0.0,
++                ).to(tl.float32)
++                qnorm_acc += tl.sum(qn * qn, axis=1)
++                knorm_acc += tl.sum(knn * knn, axis=1)
++            q_rnorm = tl.where(mask_s, 1.0 / tl.sqrt(qnorm_acc + 1e-6), 0.0)
++            k_rnorm = tl.where(mask_s, 1.0 / tl.sqrt(knorm_acc + 1e-6), 0.0)
++        else:
++            q_rnorm = tl.where(mask_s, 1.0, 0.0)
++            k_rnorm = tl.where(mask_s, 1.0, 0.0)
++
++        cache_valid = o_c < b_write_pos
++        phys_c = (b_cache_base + o_c) & (MAX_CACHE_LEN - 1)
++        phys_spec = (b_cache_base + b_wp_i + o_s) & (MAX_CACHE_LEN - 1)
++        gates = tl.load(g_cache + replay_idx * stride_g_slot + i_hv * MAX_CACHE_LEN
++                        + phys_c, mask=cache_valid, other=0.0).to(tl.float32)
++        total = tl.sum(gates, axis=0)
++        decay = tl.where(cache_valid, tl.exp(total - tl.cumsum(gates, axis=0)), 0.0)
++        total_decay = tl.exp(total)
++        off_d = (i_hv * MAX_CACHE_LEN + phys_c[:, None]) * V + o_v[None, :]
++        valid_d = cache_valid[:, None] & mask_v[None, :]
++        updates = tl.load(d_cache + replay_idx * stride_d_slot + off_d,
++                          mask=valid_d, other=0.0).to(tl.float32)
++        if STORE_D_RESIDUAL:
++            updates += tl.load(rawv_cache + replay_idx * stride_rawv_slot + off_d,
++                               mask=valid_d, other=0.0).to(tl.float32)
++        scaled = updates * decay[:, None]
++        active_hi = scaled.to(k_cache.dtype.element_ty)
++        active_lo = (scaled - active_hi.to(tl.float32)).to(k_cache.dtype.element_ty)
++
++        hw_q = tl.zeros([BV, BS], dtype=tl.float32)
++        hw_k = tl.zeros([BV, BS], dtype=tl.float32)
++        kk_mat = tl.zeros([BS, BS], dtype=tl.float32)
++        kq_mat = tl.zeros([BS, BS], dtype=tl.float32)
++
++        write_k = (i_v == 0) and (i_hv == i_h * (HV // H))
++
++        for kk in range(NK):
++            o_kt = kk * BKT + tl.arange(0, BKT)
++            mask_kt = o_kt < K
++            # Finish D^T K before loading the checkpoint. Only its rounded
++            # BF16 tile is live when the window projections start.
++            off_k = (i_h * MAX_CACHE_LEN + phys_c[:, None]) * K + o_kt[None, :]
++            valid_k = cache_valid[:, None] & mask_kt[None, :]
++            keys = tl.load(k_cache + replay_idx * stride_k_slot + off_k,
++                           mask=valid_k, other=0.0)
++            delta = tl.dot(tl.trans(active_hi), keys)
++            delta += tl.dot(tl.trans(active_lo), keys)
++            if STORE_K_RESIDUAL:
++                low = tl.load(rawk_cache + replay_idx * stride_rawk_slot + off_k,
++                              mask=valid_k, other=0.0)
++                delta += tl.dot(tl.trans(active_hi), low)
++                delta += tl.dot(tl.trans(active_lo), low)
++            p_h0 = (h0 + state_idx * stride_state_slot + i_hv * V * K
++                    + o_v[:, None] * K + o_kt[None, :])
++            valid_h = mask_v[:, None] & mask_kt[None, :]
++            sc_tile = tl.load(p_h0, mask=valid_h, other=0.0)
++            sc_tile = tl.fma(sc_tile.to(tl.float32), total_decay, delta).to(p_h0.dtype.element_ty)
++            tl.store(p_h0, sc_tile, mask=valid_h)
++
++            q_tile = tl.load(
++                q + (bos + o_s_safe[:, None]) * stride_q_t + i_h * K + o_kt[None, :],
++                mask=mask_kt[None, :],
++                other=0.0,
++            ).to(tl.float32)
++            k_tile = tl.load(
++                k + (bos + o_s_safe[:, None]) * stride_k_t + i_h * K + o_kt[None, :],
++                mask=mask_kt[None, :],
++                other=0.0,
++            ).to(tl.float32)
++            q_precise = q_tile * (q_rnorm * scale)[:, None]
++            k_precise = k_tile * k_rnorm[:, None]
++            k_store_tile = k_precise.to(k_cache.dtype.element_ty)
++            k_residual_tile = (k_precise - k_store_tile.to(tl.float32)).to(
++                k.dtype.element_ty
++            )
++            q_tile = q_precise.to(q.dtype.element_ty)
++            k_tile = k_store_tile
++            qT = tl.trans(q_tile)
++            kT = tl.trans(k_tile)
++            kk_mat += tl.dot(k_tile, kT, input_precision=DOT_PRECISION)
++            kq_mat += tl.dot(k_tile, qT, input_precision=DOT_PRECISION)
++            if STORE_K_RESIDUAL:
++                k_residual_T = tl.trans(k_residual_tile)
++                kk_mat += tl.dot(k_tile, k_residual_T, input_precision=DOT_PRECISION)
++                kk_mat += tl.dot(k_residual_tile, kT, input_precision=DOT_PRECISION)
++                kk_mat += tl.dot(
++                    k_residual_tile, k_residual_T, input_precision=DOT_PRECISION
++                )
++                kq_mat += tl.dot(k_residual_tile, qT, input_precision=DOT_PRECISION)
++
++            hw_q += tl.dot(sc_tile, qT)
++            hw_k += tl.dot(sc_tile, kT)
++            if STORE_K_RESIDUAL:
++                hw_k += tl.dot(sc_tile, k_residual_T)
++
++            if write_k:
++                # The prefix and draft occupy disjoint intervals modulo L.
++                dst_k = (i_h * MAX_CACHE_LEN + phys_spec[:, None]) * K + o_kt[None, :]
++                valid = mask_s[:, None] & mask_kt[None, :] & (b_write_pos + o_s[:, None] < MAX_CACHE_LEN)
++                if STORE_K_RESIDUAL:
++                    tl.store(rawk_cache + replay_idx * stride_rawk_slot + dst_k, k_residual_tile, valid)
++                tl.store(k_cache + replay_idx * stride_k_slot + dst_k, k_store_tile, valid)
++
++        A_log_val = tl.load(A_log + i_hv).to(tl.float32)
++        dt_bias_val = tl.load(dt_bias + i_hv).to(tl.float32)
++        a_s = tl.load(a + (bos + o_s_safe) * stride_a_t + i_hv, mask=mask_s, other=0.0).to(
++            tl.float32
++        )
++        b_s = tl.load(b + (bos + o_s_safe) * stride_b_t + i_hv, mask=mask_s, other=0.0).to(
++            tl.float32
++        )
++        x = a_s + dt_bias_val
++        softplus_x = tl.where(x <= SOFTPLUS_THRESHOLD, tl.log(1.0 + tl.exp(x)), x)
++        g_s = tl.where(mask_s, -tl.exp(A_log_val) * softplus_x, 0.0)
++        # Explicit sigmoid expression (NOT tl.sigmoid): bitwise clone of
++        # fused_sigmoid_gating_delta_rule_update_kernel's beta so the fp32 value
++        # stored to beta_cache is exactly what the recurrent baseline would compute.
++        beta_s = tl.where(mask_s, 1.0 / (1.0 + tl.exp(-b_s)), 0.0)
++        G_s = tl.cumsum(g_s, axis=0)
++        expG_s = tl.exp(G_s)
++
++        lower = (o_s[:, None] > o_s[None, :]) & mask_s[:, None] & mask_s[None, :]
++        diff_ij = G_s[:, None] - G_s[None, :]
++        A_mat = tl.where(lower, beta_s[:, None] * tl.exp(diff_ij) * kk_mat, 0.0)
++
++        b_Ai = -A_mat
++        for ii in range(2, BS):
++            row = tl.sum(tl.where((o_s == ii)[:, None], -A_mat, 0.0), axis=0)
++            row = tl.where(o_s < ii, row, 0.0)
++            row = row + tl.sum(
++                row[:, None] * tl.where((o_s < ii)[:, None], b_Ai, 0.0), axis=0
++            )
++            b_Ai = tl.where((o_s == ii)[:, None], row, b_Ai)
++        T_mat = b_Ai + (o_s[:, None] == o_s[None, :]).to(tl.float32)
++
++        # ------------------------------------------------------------------
++        # R and D_spec = R @ T^T.
++        # ------------------------------------------------------------------
++        p_v = v + (bos + o_s_safe[None, :]) * stride_v_t + i_hv * V + o_v[:, None]
++        v_tile = tl.load(p_v, mask=mask_v[:, None] & mask_s[None, :], other=0.0).to(
++            tl.float32
++        )
++        R_mat = beta_s[None, :] * (v_tile - expG_s[None, :] * hw_k)
++        D_spec = tl.zeros([BV, BS], dtype=tl.float32)
++        for j in tl.static_range(BS):
++            Rj = tl.sum(tl.where((o_s == j)[None, :], R_mat, 0.0), axis=1)
++            Tj = tl.sum(tl.where((o_s == j)[None, :], T_mat, 0.0), axis=1)
++            D_spec = tl.where(
++                (o_s >= j)[None, :], tl.fma(Rj[:, None], Tj[None, :], D_spec), D_spec
++            )
++
++        # ------------------------------------------------------------------
++        # outputs.
++        # ------------------------------------------------------------------
++        causalF = (o_s[:, None] <= o_s[None, :]) & mask_s[:, None] & mask_s[None, :]
++        diff_ji = G_s[None, :] - G_s[:, None]
++        F_mat = tl.where(causalF, tl.exp(diff_ji) * kq_mat, 0.0)
++        DF = tl.zeros([BV, BS], dtype=tl.float32)
++        for j in tl.static_range(BS):
++            Dj = tl.sum(tl.where((o_s == j)[None, :], D_spec, 0.0), axis=1)
++            Fj = tl.sum(tl.where((o_s == j)[:, None], F_mat, 0.0), axis=0)
++            DF = tl.where((o_s >= j)[None, :], tl.fma(Dj[:, None], Fj[None, :], DF), DF)
++        O_tile = expG_s[None, :] * hw_q + DF
++
++        tl.store(p_o, tl.trans(O_tile).to(p_o.dtype.element_ty), mask=out_mask)
++
++        # ------------------------------------------------------------------
++        # write speculative d / raw-v / g / beta at circular positions (phys_spec).
++        # ------------------------------------------------------------------
++        spec_pos = b_write_pos + o_s
++        spec_store_mask = mask_s & (spec_pos < MAX_CACHE_LEN)
++        p_cur_d = d_cache + (
++            replay_idx * stride_d_slot
++            + (i_hv * MAX_CACHE_LEN + phys_spec[None, :]) * V
++            + o_v[:, None]
++        )
++        d_hi = D_spec.to(p_cur_d.dtype.element_ty)
++        tl.store(
++            p_cur_d,
++            d_hi,
++            mask=mask_v[:, None] & spec_store_mask[None, :],
++        )
++        if STORE_D_RESIDUAL:
++            p_cur_v = rawv_cache + (
++                replay_idx * stride_rawv_slot
++                + (i_hv * MAX_CACHE_LEN + phys_spec[None, :]) * V
++                + o_v[:, None]
++            )
++            tl.store(
++                p_cur_v,
++                (D_spec - d_hi.to(tl.float32)).to(p_cur_v.dtype.element_ty),
++                mask=mask_v[:, None] & spec_store_mask[None, :],
++            )
++        if i_v == 0:
++            p_cur_g = (
++                g_cache + replay_idx * stride_g_slot + i_hv * MAX_CACHE_LEN + phys_spec
++            )
++            tl.store(p_cur_g, g_s, mask=spec_store_mask)
++
++
+ @triton.jit
+ def _gdn_replayssm_commit_rows_kernel(
+     ssm_state_indices,
+@@ -1270,6 +1614,7 @@ def _advance_gdn_spec_cursors_kernel(
+     STRIDE_WP: tl.constexpr = 1,
+     STRIDE_CB: tl.constexpr = 1,
+     STRIDE_FL: tl.constexpr = 1,
++    INLINE_PREFOLD: tl.constexpr = False,
+ ):
+     offs = tl.arange(0, BLOCK)
+     row_mask = offs < n_rows
+@@ -1319,7 +1664,18 @@ def _advance_gdn_spec_cursors_kernel(
+     # history is max_cache_len - 2*max_spec_len + 1; raise the cache length
+     # for more. The pool enforces max_cache_len >= max_spec_len; below
+     # 2 * max_spec_len every commit folds.
+-    if FOLD_EVERY_COMMIT:
++    if INLINE_PREFOLD:
++        # R3 folds AFTER crossing L-2D. Defer exactly that prefix until
++        # the next verify. Below threshold wp+a <= L-D, otherwise a <= D.
++        # Initial/reused and drained rows start at zero. Prepare checks
++        # restored rows and explicit flushes before the first local layer.
++        PREFOLD_THRESH: tl.constexpr = MAX_CACHE_LEN - 2 * MAX_SPEC_LEN + 1
++        folded = ((write_pos >= PREFOLD_THRESH) & (write_pos + MAX_SPEC_LEN <= MAX_CACHE_LEN)
++                  & (is_flush_cur == 0))
++        new_base = tl.where(folded, (cache_base + write_pos) & (CACHE_BUF_LEN - 1), cache_base)
++        new_wp = tl.where(folded, total_commit, write_pos + total_commit)
++        next_is_flush = tl.zeros([BLOCK], tl.int8)
++    elif FOLD_EVERY_COMMIT:
+         next_is_flush = (new_wp > 0).to(tl.int8)
+     else:
+         next_is_flush = ((new_wp + 2 * MAX_SPEC_LEN) > MAX_CACHE_LEN).to(tl.int8)
+@@ -1366,6 +1722,7 @@ def _launch_gdn_spec(
+     bs_min,
+     null_block_id,
+     dot_precision,
++    prefold_width=0, fold_rows=None, fold_count=None,
+ ):
+     num_slots, HV, V, K = checkpoint_state.shape
+     H = k.shape[1]
+@@ -1454,6 +1811,7 @@ def _launch_gdn_spec(
+         STORE_D_RESIDUAL=store_residual,
+         STORE_K_RESIDUAL=store_residual,
+         IS_FLUSH=is_flush_kernel,
++        SKIP_PREFOLD_WIDTH=prefold_width,
+         NULL_BLOCK_ID=null_block_id,
+         DOT_PRECISION=dot_precision,
+         num_warps=num_warps,
+@@ -1462,6 +1820,21 @@ def _launch_gdn_spec(
+         STRIDE_CB=cache_base.stride(0),
+         STRIDE_FL=is_flush.stride(0),
+     )
++    if prefold_width and B > 0:
++        grid_y = min(B, max(64, triton.cdiv(B, 4)))
++        _gdn_replayssm_prefold_verify_kernel[(triton.cdiv(V, 32), grid_y, HV)](
++            q, k, v, a, b, A_log, dt_bias, out, checkpoint_state, d_cache, k_cache,
++            g_cache, rawv_buf, rawk_buf, query_start_loc, ssm_state_indices, replay_indices,
++            write_pos, cache_base, scale, fold_rows, fold_count,
++            q.stride(0), k.stride(0), v.stride(0), a.stride(0), b.stride(0), out.stride(0),
++            checkpoint_state.stride(0), d_cache.stride(0), k_cache.stride(0), g_cache.stride(0),
++            rawv_buf.stride(0), rawk_buf.stride(0), query_start_loc.stride(0),
++            ssm_state_indices.stride(0), replay_indices.stride(0), write_pos.stride(0),
++            cache_base.stride(0), H=H, HV=HV, K=K, V=V, BV=32, BS=BS,
++            BC=BC, NK=2, BKT=BKT, MAX_CACHE_LEN=max_cache_len, SOFTPLUS_THRESHOLD=20.0,
++            USE_QK_L2NORM_IN_KERNEL=use_qk_l2norm_in_kernel, STORE_D_RESIDUAL=store_residual,
++            STORE_K_RESIDUAL=store_residual, DOT_PRECISION=dot_precision, num_warps=1, num_stages=1,
++        )
+ 
+ 
+ def _launch_gdn_exact_fold(
+@@ -1567,6 +1940,9 @@ def gdn_replayssm_spec_decode(
+     launch_mode: str = "both",
+     # Triton only accepts TF32 input precision on Ampere-or-newer NVIDIA GPUs.
+     dot_precision: str = "tf32" if is_tf32_supported else "ieee",
++    prefold_width: int = 0,
++    fold_rows=None,
++    fold_count=None,
+ ):
+     """GDN cached speculative-decode on a CIRCULAR ring cache (split-qkv varlen).
+ 
+@@ -1581,6 +1957,11 @@ def gdn_replayssm_spec_decode(
+     The circular history and cursors are request-keyed by ``replay_indices``;
+     the checkpoint remains keyed by physical ``ssm_state_indices``.
+     """
++    if prefold_width:
++        assert launch_mode == "verify" and nk == 2 and beta_cache is None
++        assert checkpoint_state.dtype == torch.bfloat16 and max_spec_len <= prefold_width
++        assert 0 < 2 * prefold_width <= max_cache_len and max_cache_len >= 16
++        assert fold_rows is not None and fold_count is not None
+     if scale is None:
+         scale = checkpoint_state.shape[-1] ** -0.5
+     batch_size = query_start_loc.shape[0] - 1
+@@ -1654,6 +2035,7 @@ def gdn_replayssm_spec_decode(
+             bs_min,
+             null_block_id,
+             dot_precision,
++            prefold_width, fold_rows, fold_count,
+         )
+     if launch_mode in ("both", "flush"):
+         _launch_gdn_spec(
+@@ -1706,6 +2088,7 @@ def commit_gdn_replayssm_spec(
+     fold_every_commit: bool = False,
+     cache_buf_len: int | None = None,
+     null_block_id: int = 0,
++    inline_prefold: bool = False,
+ ):
+     """Advance request-keyed cursors once per verify step (device-only).
+ 
+@@ -1733,6 +2116,7 @@ def commit_gdn_replayssm_spec(
+         MAX_SPEC_LEN=0 if fold_every_commit else max_spec_len,
+         CACHE_BUF_LEN=cache_buf_len,
+         FOLD_EVERY_COMMIT=fold_every_commit,
++        INLINE_PREFOLD=inline_prefold,
+         BLOCK=BLOCK,
+         NULL_BLOCK_ID=null_block_id,
+         STRIDE_WP=write_pos.stride(0),
+@@ -1937,6 +2321,7 @@ def commit_gdn_replayssm_after_verify(
+     conv_pending_step: torch.Tensor | None = None,
+     defer_conv: bool = True,
+     fold_every_commit: bool,
++    inline_prefold: bool = False,
+     max_spec_len: int | None = None,  # needed only without fold_every_commit
+     mamba_track_indices: torch.Tensor | None = None,
+     mamba_steps_to_track: torch.Tensor | None = None,
+@@ -1955,6 +2340,11 @@ def commit_gdn_replayssm_after_verify(
+         fused_conv_window_scatter_with_mask,
+     )
+ 
++    inline_prefold = (
++        inline_prefold and not fold_every_commit and mamba_track_indices is None
++        and spec_state.temporal.dtype == torch.bfloat16
++        and max_spec_len is not None and 0 < 2 * max_spec_len <= spec_state.replayssm_d.shape[-2]
++    )
+     commit_gdn_replayssm_spec(
+         write_pos=write_pos,
+         cache_base=cache_base,
+@@ -1965,27 +2355,29 @@ def commit_gdn_replayssm_after_verify(
+         max_cache_len=spec_state.replayssm_d.shape[-2],
+         max_spec_len=max_spec_len,
+         fold_every_commit=fold_every_commit,
++        inline_prefold=inline_prefold,
+         null_block_id=null_block_id,
+     )
+-    # Capacity rows fold all layers in one launch; track rows snapshot the
+-    # exact crossing state without disturbing the active circular history.
+-    commit_gdn_replayssm_circular(
+-        checkpoint_state=spec_state.temporal,
+-        d_cache=spec_state.replayssm_d,
+-        k_cache=spec_state.replayssm_k,
+-        g_cache=spec_state.replayssm_g,
+-        d_residual_cache=spec_state.replayssm_rawv,
+-        k_residual_cache=spec_state.replayssm_rawk,
+-        state_batch_indices=state_batch_indices,
+-        replay_indices=replay_indices,
+-        write_pos=write_pos,
+-        cache_base=cache_base,
+-        is_flush=is_flush,
+-        accept_lens=accept_lens,
+-        mamba_track_indices=mamba_track_indices,
+-        mamba_steps_to_track=mamba_steps_to_track,
+-        null_block_id=null_block_id,
+-    )
++    if not inline_prefold:
++        # Capacity rows fold all layers in one launch; track rows snapshot the
++        # exact crossing state without disturbing the active circular history.
++        commit_gdn_replayssm_circular(
++            checkpoint_state=spec_state.temporal,
++            d_cache=spec_state.replayssm_d,
++            k_cache=spec_state.replayssm_k,
++            g_cache=spec_state.replayssm_g,
++            d_residual_cache=spec_state.replayssm_rawv,
++            k_residual_cache=spec_state.replayssm_rawk,
++            state_batch_indices=state_batch_indices,
++            replay_indices=replay_indices,
++            write_pos=write_pos,
++            cache_base=cache_base,
++            is_flush=is_flush,
++            accept_lens=accept_lens,
++            mamba_track_indices=mamba_track_indices,
++            mamba_steps_to_track=mamba_steps_to_track,
++            null_block_id=null_block_id,
++        )
+     if conv_pending_step is not None:
+         defer = defer_conv and mamba_track_indices is None
+         steps = last_correct_step_indices if defer else None
+diff --git a/python/sglang/kernels/ops/attention/sparse_gqa_prefill_sm120.py b/python/sglang/kernels/ops/attention/sparse_gqa_prefill_sm120.py
+index ffb9dcc0..e045a749 100644
+--- a/python/sglang/kernels/ops/attention/sparse_gqa_prefill_sm120.py
++++ b/python/sglang/kernels/ops/attention/sparse_gqa_prefill_sm120.py
+@@ -3,6 +3,7 @@
+ 
+ from __future__ import annotations
+ 
++import os
+ from typing import TYPE_CHECKING
+ 
+ import torch
+@@ -33,13 +34,17 @@ def _jit_sparse_gqa_prefill_sm120_module() -> Module:
+     l1 = "true" if _CACHE_L1 else "false"
+     return load_jit(
+         "sparse_gqa_prefill_sm120",
+-        f"{_MIN_BLOCKS}_{_AHEAD}_{l1}_{_WARPS}",
++        f"{_MIN_BLOCKS}_{_AHEAD}_{l1}_{_WARPS}_chunked",
+         cuda_files=["attention/sparse_gqa_prefill_sm120.cuh"],
+         cuda_wrappers=[
+             (
+                 "run",
+                 f"sglang::sparse_gqa_prefill_sm120::run<{_MIN_BLOCKS}, {_AHEAD}, {l1}, {_WARPS}>",
+-            )
++            ),
++            (
++                "run_chunked",
++                f"sglang::sparse_gqa_prefill_sm120::run_chunked<{_MIN_BLOCKS}, {_AHEAD}, {l1}, {_WARPS}>",
++            ),
+         ],
+     )
+ 
+@@ -64,7 +69,7 @@ def can_use_sparse_gqa_prefill_sm120(
+     """Return whether the SM120 sparse GQA prefill kernel supports these operands."""
+     if not (
+         q.is_cuda
+-        and current_arch().is_sm(12, 0)
++        and (current_arch().is_sm(12, 0) or (os.getenv("SGLANG_QSA_CUDA_CHUNKED_PREFILL") == "1" and current_arch().major >= 8))
+         and not torch.compiler.is_compiling()
+         and _is_bf16_heads(q, _HEADS)
+         and _is_bf16_heads(k, _KV_HEADS)
+@@ -111,3 +116,81 @@ def sparse_gqa_prefill_sm120(
+         q, k, v, out, indices, cu_seqlens, float(scale), int(max_seqlen_k)
+     )
+     return out
++
++
++def can_use_sparse_gqa_prefill_chunked(
++    q: torch.Tensor,
++    k: torch.Tensor,
++    v: torch.Tensor,
++    max_q: int,
++    indices: torch.Tensor,
++    cu_seqlens_q: torch.Tensor,
++    cu_seqlens_k: torch.Tensor,
++    kv_lens: torch.Tensor,
++) -> bool:
++    """Return whether the universal SM80+ bit-exact CUDA sparse GQA kernel supports chunked/extend."""
++    if not (
++        q.is_cuda
++        and current_arch().major >= 8
++        and not torch.compiler.is_compiling()
++        and _is_bf16_heads(q, _HEADS)
++        and _is_bf16_heads(k, _KV_HEADS)
++        and _is_bf16_heads(v, _KV_HEADS)
++    ):
++        return False
++    rows = q.shape[0]
++    sequences = cu_seqlens_q.numel() - 1
++    return (
++        rows >= _MIN_PREFILL_ROWS
++        and 0 < max_q <= _MAX_SEQLEN
++        and 0 < sequences <= _MAX_BATCH
++        and k.shape[0] == v.shape[0]
++        and k.shape[0] > 0
++        and indices.ndim == 2
++        and indices.shape[0] == rows
++        and 1 <= indices.shape[1] <= (1 << 31) - 1
++        and indices.dtype == torch.int32
++        and indices.is_contiguous()
++        and cu_seqlens_q.ndim == 1
++        and cu_seqlens_k.shape == cu_seqlens_q.shape
++        and cu_seqlens_q.dtype in (torch.int32, torch.int64)
++        and cu_seqlens_k.dtype in (torch.int32, torch.int64)
++        and cu_seqlens_q.is_contiguous()
++        and cu_seqlens_k.is_contiguous()
++        and kv_lens.shape == (sequences,)
++        and kv_lens.dtype == torch.int32
++        and kv_lens.is_contiguous()
++        and k.data_ptr() % 16 == 0
++        and v.data_ptr() % 16 == 0
++        and q.data_ptr() % 4 == 0
++        and indices.data_ptr() % 4 == 0
++        and kv_lens.data_ptr() % 4 == 0
++        and k.device
++        == v.device
++        == indices.device
++        == cu_seqlens_q.device
++        == cu_seqlens_k.device
++        == kv_lens.device
++        == q.device
++    )
++
++
++def sparse_gqa_prefill_chunked(
++    q: torch.Tensor,
++    k: torch.Tensor,
++    v: torch.Tensor,
++    indices: torch.Tensor,
++    cu_seqlens_q: torch.Tensor,
++    cu_seqlens_k: torch.Tensor,
++    kv_lens: torch.Tensor,
++    scale: float,
++    max_q: int,
++) -> torch.Tensor:
++    """Bit-identical SM80-SM120 drop-in for ``sparse_gqa_fwd_interface_triton_ck``."""
++    out = torch.empty_like(q)
++    cq = cu_seqlens_q if cu_seqlens_q.dtype == torch.int64 else cu_seqlens_q.to(torch.int64)
++    ck = cu_seqlens_k if cu_seqlens_k.dtype == torch.int64 else cu_seqlens_k.to(torch.int64)
++    _jit_sparse_gqa_prefill_sm120_module().run_chunked(
++        q, k, v, out, indices, cq.contiguous(), ck.contiguous(), kv_lens, float(scale), int(max_q)
++    )
++    return out
+diff --git a/python/sglang/srt/layers/attention/dsa/dsa_topk_backend.py b/python/sglang/srt/layers/attention/dsa/dsa_topk_backend.py
+index 560baa37..54abd333 100644
+--- a/python/sglang/srt/layers/attention/dsa/dsa_topk_backend.py
++++ b/python/sglang/srt/layers/attention/dsa/dsa_topk_backend.py
+@@ -272,6 +272,24 @@ class DSATopKBackend(Enum):
+         raise RuntimeError(f"Unsupported {self = } for SGLANG_DSA_FUSE_TOPK.")
+ 
+ 
++def topk_unfused_v2(
++    logits: torch.Tensor,
++    lengths: torch.Tensor,
++    topk: int,
++    row_starts: Optional[torch.Tensor] = None,
++) -> torch.Tensor:
++    """Select row-local indices for DSA and QSA. The scorer supplies aligned
++    rows and must not reuse logits after the ragged transform."""
++    lengths = lengths.to(torch.int32)
++    return _topk_transform_v2_ragged(
++        logits,
++        lengths,
++        topk,
++        torch.zeros_like(lengths),
++        None if row_starts is None else row_starts.to(torch.int32),
++    )
++
++
+ def _topk_unfused(
+     score: torch.Tensor,
+     lengths: torch.Tensor,
+diff --git a/python/sglang/srt/layers/attention/hybrid_linear_attn_backend.py b/python/sglang/srt/layers/attention/hybrid_linear_attn_backend.py
+index 83cbf286..d670db67 100644
+--- a/python/sglang/srt/layers/attention/hybrid_linear_attn_backend.py
++++ b/python/sglang/srt/layers/attention/hybrid_linear_attn_backend.py
+@@ -75,6 +75,7 @@ _validate_mamba_replay_state_indices = (
+ _REPLAY_USE_PTX = torch.version.hip is None
+ 
+ 
++_GDN_INLINE_PREFOLD = os.getenv("SGLANG_GDN_INLINE_PREFOLD", "0") == "1"
+ _GDN_LAZY_FOLD = os.getenv("SGLANG_GDN_REPLAYSSM_LAZY_FOLD", "0") == "1"
+ 
+ 
+@@ -137,6 +138,16 @@ def _gdn_fold_options(runner, state, track_indices, draft_token_num=None):
+         )
+     ):
+         return dict(fold_every_commit=True)
++    if (
++        _GDN_INLINE_PREFOLD
++        and state.temporal.dtype == ring.dtype == state.replayssm_k.dtype == torch.bfloat16
++        and state.replayssm_beta is None and ring.shape[-2] >= 16
++        # A captured verify must not be reused with variable tracking destinations.
++        and triton.knobs.language.default_fp_fusion
++        and not getattr(triton.knobs.language, "force_disable_fp_fusion", False)
++        and not get_exec().mamba.enable_mamba_extra_buffer
++    ):
++        return dict(fold_every_commit=False, max_spec_len=width, inline_prefold=True)
+     return dict(fold_every_commit=False, max_spec_len=width)
+ 
+ 
+diff --git a/python/sglang/srt/layers/attention/linear/gdn_backend.py b/python/sglang/srt/layers/attention/linear/gdn_backend.py
+index 9f22aaac..db16e090 100644
+--- a/python/sglang/srt/layers/attention/linear/gdn_backend.py
++++ b/python/sglang/srt/layers/attention/linear/gdn_backend.py
+@@ -29,6 +29,8 @@ from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
+     HybridLinearAttnBackend,
+     MambaAttnBackendBase,
+     _GDN_LAZY_CONV,
++    _GDN_INLINE_PREFOLD,
++    _gdn_fold_options,
+     _gdn_lazy_conv_enabled,
+ )
+ from sglang.srt.layers.attention.linear.gdn_prefill_graph import (
+@@ -785,6 +787,9 @@ class GDNAttnBackend(MambaAttnBackendBase):
+                 f"{self.conv_states_shape[-1]=} should be less than {FLA_CHUNK_SIZE}"
+             )
+ 
++        self._prefold_buffers = {}
++        self._prefold_active = None
++        self._prefold_graph_refs = []
+         self._replayssm_verify_num_stages = (
+             envs.SGLANG_GDN_REPLAYSSM_VERIFY_NUM_STAGES.get()
+         )
+@@ -1849,6 +1854,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
+                 )
+             elif use_replayssm_spec:
+                 core_attn_out = self._replayssm_target_verify(
++                    tracking=_GDN_INLINE_PREFOLD and forward_batch.mamba_track_indices is not None,
+                     layer=layer,
+                     query=query,
+                     key=key,
+@@ -1958,6 +1964,9 @@ class GDNAttnBackend(MambaAttnBackendBase):
+                 prefill_metadata=self.kernel_prefill_metadata,
+                 layer_id=layer.layer_id,
+                 extend_prefix_lens=forward_batch.extend_prefix_lens,
++                extend_seq_lens_cpu=getattr(
++                    forward_batch, "extend_seq_lens_cpu", None
++                ),
+                 track_state=h_track_buf,
+                 needs_track_state=(
+                     forward_metadata.has_mamba_track_mask
+@@ -2334,6 +2343,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
+         cache_indices: torch.Tensor,
+         replay_indices: torch.Tensor,
+         query_start_loc: torch.Tensor,
++        tracking: bool = False,
+         draft_token_num: int,
+     ) -> torch.Tensor:
+         """ReplaySSM GDN spec-verify (Part B of #28511).
+@@ -2352,6 +2362,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
+         """
+         from sglang.kernels.ops.attention.linear.gdn_replayssm_spec_decode import (
+             gdn_replayssm_spec_decode,
++            prepare_prefold_rows,
+         )
+ 
+         H, K = layer.num_k_heads, layer.head_k_dim
+@@ -2367,7 +2378,41 @@ class GDNAttnBackend(MambaAttnBackendBase):
+         d_cache = layer_cache.replayssm_d  # [slots, HV, L, V]
+         max_cache_len = d_cache.shape[-2]  # ring length L
+         out = q.new_empty(seq_len, HV, V)
+-        if self._replayssm_verify_cuda and (
++        prefold_width = 0
++        fold_rows = fold_count = None
++        if _GDN_INLINE_PREFOLD:
++            state = mamba_pool.get_speculative_mamba2_params_all_layers()
++            opts = _gdn_fold_options(self._model_runner, state, None, draft_token_num)
++            if opts.get("inline_prefold"):
++                width = opts["max_spec_len"]  # Pool maximum, even for narrower verifies.
++                batch = query_start_loc.shape[0] - 1
++                is_first_layer = self.state_layer_indices[layer.layer_id] == 0
++                if not tracking:
++                    prefold_width = width
++                    if is_first_layer:
++                        key = (q.device, batch)
++                        bufs = self._prefold_buffers.get(key)
++                        if bufs is None:
++                            bufs = (
++                                torch.empty(batch, dtype=torch.int32, device=q.device),
++                                torch.empty(1, dtype=torch.int32, device=q.device),
++                            )
++                            if torch.cuda.is_current_stream_capturing():
++                                self._prefold_graph_refs.append(bufs)
++                            else:
++                                self._prefold_buffers[key] = bufs
++                        self._prefold_active = bufs
++                    fold_rows, fold_count = self._prefold_active
++                elif is_first_layer:
++                    self._prefold_active = None
++                if is_first_layer:
++                    # Tracking drains any deferred prefix and uses the stock verify + commit.
++                    prepare_prefold_rows(
++                        state, cache_indices[:batch], replay_indices,
++                        mamba_pool.replayssm_spec_write_pos, mamba_pool.replayssm_cache_base,
++                        mamba_pool.replayssm_is_flush, width, fold_rows, fold_count,
++                    )
++        if not prefold_width and self._replayssm_verify_cuda and (
+             self._replayssm_target_verify_cuda(
+                 layer=layer,
+                 q=q,
+@@ -2422,6 +2467,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
+             # Capacity folds are committed once across every GDN layer after
+             # acceptance; the active path is therefore a single launch/layer.
+             launch_mode="verify",
++            prefold_width=prefold_width, fold_rows=fold_rows, fold_count=fold_count,
+             num_stages=self._replayssm_verify_num_stages,
+         )
+         # Match the recurrent target_verify output shape (== value.shape).
+diff --git a/python/sglang/srt/layers/attention/linear/kernels/gdn_flashinfer.py b/python/sglang/srt/layers/attention/linear/kernels/gdn_flashinfer.py
+index 7ba2ca7f..bed80eca 100644
+--- a/python/sglang/srt/layers/attention/linear/kernels/gdn_flashinfer.py
++++ b/python/sglang/srt/layers/attention/linear/kernels/gdn_flashinfer.py
+@@ -272,6 +272,9 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
+             raise RuntimeError("FlashInfer GDN decode kernel is unavailable.")
+ 
+         sm_major = torch.cuda.get_device_capability()[0]
++        self._num_sms = torch.cuda.get_device_properties(
++            torch.cuda.current_device()
++        ).multi_processor_count
+         # extend() runs prefill on a gathered copy of each state: float32 on SM90
+         # and SM120 (the SM120 kernel only accepts float32), the pool dtype on SM100.
+         self._prefill_needs_fp32_state = sm_major < 10 or sm_major >= 12
+@@ -600,19 +603,55 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
+             if num_state_checkpoints > 0
+             else None
+         )
+-        output_fi, output_state_fi = self._run_prefill(
+-            q=q_fi,
+-            k=k_fi,
+-            v=v_fi,
+-            alpha=alpha_fi,
+-            beta=beta_fi,
+-            initial_state=initial_state_fi,
+-            cu_seqlens=cu_seqlens,
+-            output=output_fi,
+-            state_checkpoints=state_checkpoints,
+-            checkpoint_cu_starts=state_checkpoint_cu_starts,
+-            checkpoint_every_n_tokens=state_checkpoint_every_n_tokens,
+-        )
++        use_cp: str | bool = "auto"
++        extend_seq_lens_cpu = kwargs.get("extend_seq_lens_cpu")
++        if (
++            extend_seq_lens_cpu is not None
++            and num_state_checkpoints == 0
++            and 2 <= len(extend_seq_lens_cpu) <= _MAX_PREWARM_CP_SEQUENCES
++        ):
++            max_seq_len = max(extend_seq_lens_cpu)
++            total_seq = sum(extend_seq_lens_cpu)
++            if max_seq_len >= 4096 and total_seq > 0:
++                num_heads = max(q_fi.shape[1], num_v_heads)
++                # Caller-side SM-aware skew rule (FlashInfer #10741): enable CP
++                # only when a straggler dominates non-CP latency beyond CP's
++                # ~4x per-token fixup cost (protects low-SM GPUs from regressing).
++                if max_seq_len * self._num_sms > 4.0 * total_seq * num_heads:
++                    use_cp = True
++
++        try:
++            output_fi, output_state_fi = self._run_prefill(
++                q=q_fi,
++                k=k_fi,
++                v=v_fi,
++                alpha=alpha_fi,
++                beta=beta_fi,
++                initial_state=initial_state_fi,
++                cu_seqlens=cu_seqlens,
++                output=output_fi,
++                state_checkpoints=state_checkpoints,
++                checkpoint_cu_starts=state_checkpoint_cu_starts,
++                checkpoint_every_n_tokens=state_checkpoint_every_n_tokens,
++                use_cp=use_cp,
++            )
++        except ValueError:
++            if use_cp is not True:
++                raise
++            output_fi, output_state_fi = self._run_prefill(
++                q=q_fi,
++                k=k_fi,
++                v=v_fi,
++                alpha=alpha_fi,
++                beta=beta_fi,
++                initial_state=initial_state_fi,
++                cu_seqlens=cu_seqlens,
++                output=output_fi,
++                state_checkpoints=state_checkpoints,
++                checkpoint_cu_starts=state_checkpoint_cu_starts,
++                checkpoint_every_n_tokens=state_checkpoint_every_n_tokens,
++                use_cp="auto",
++            )
+ 
+         # Write back state to pool
+         scatter_pool_states(ssm_states, ssm_cache_indices, live_rows, output_state_fi)
+diff --git a/python/sglang/srt/layers/attention/qsa/kernel.py b/python/sglang/srt/layers/attention/qsa/kernel.py
+index 82c63d49..6b7ec6ea 100644
+--- a/python/sglang/srt/layers/attention/qsa/kernel.py
++++ b/python/sglang/srt/layers/attention/qsa/kernel.py
+@@ -9,9 +9,11 @@ import triton
+ import triton.language as tl
+ 
+ from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+-from sglang.srt.utils import is_hip, is_npu
++from sglang.srt.layers.attention.dsa.dsa_topk_backend import topk_unfused_v2
++from sglang.srt.utils import is_cuda, is_hip, is_npu
+ 
+ _is_npu = is_npu()
++_is_cuda = is_cuda()
+ 
+ 
+ def average_pool_qsa_keys(key_groups: torch.Tensor) -> torch.Tensor:
+@@ -60,12 +62,9 @@ def qsa_fast_topk(
+                 dsa_graph_safe=True,
+                 row_starts=starts,
+             )
+-        if topk == 512:
+-            # Prefer the JIT kernel: it ships with the sglang python package,
+-            # so top-k 512 works regardless of the installed sgl_kernel version.
+-            from sglang.kernels.ops.attention.fast_topk import fast_topk
+-
+-            return fast_topk(logits, lengths, topk=512, row_starts=starts)
++        # ROCm's AOT fast_topk_v2 only supports k=2048.
++        if _is_cuda or topk == 512:
++            return topk_unfused_v2(logits, lengths, topk, row_starts=starts)
+ 
+         from sgl_kernel import top_k as top_k_module
+ 
+diff --git a/python/sglang/srt/layers/attention/qsa/mqa.py b/python/sglang/srt/layers/attention/qsa/mqa.py
+index 9a92c1bf..2939e128 100644
+--- a/python/sglang/srt/layers/attention/qsa/mqa.py
++++ b/python/sglang/srt/layers/attention/qsa/mqa.py
+@@ -3,11 +3,13 @@ the torch implementations are the fallback and the reference."""
+ 
+ import functools
+ import math
++import os
+ from typing import Optional
+ 
+ import torch
+ 
+ from sglang.srt.utils.device import (
++    is_cuda,
+     is_gfx95_supported,
+     is_gfx942_supported,
+     is_hip,
+@@ -15,6 +17,8 @@ from sglang.srt.utils.device import (
+ )
+ 
+ _is_npu = is_npu()
++_QSA_GROUPED_INDEXER = os.getenv("SGLANG_QSA_GROUPED_INDEXER", "0") == "1"
++_align_logits = is_cuda() or is_hip()
+ 
+ try:
+     import flashinfer.comm  # noqa: F401
+@@ -32,6 +36,11 @@ except ImportError:
+     HAS_TILELANG = False
+ 
+ 
++def qsa_logits_width(width: int) -> int:
++    """Ragged top-k v2 loads four fp32 scores at a time. Pad the storage only."""
++    return (width + 3) // 4 * 4 if _align_logits else width
++
++
+ def _validate_q(q: torch.Tensor) -> None:
+     if q.ndim != 3 or q.shape[1] <= 0 or q.shape[2] <= 0:
+         raise ValueError(f"QSA requires q [tokens, heads, head_dim], got {q.shape}")
+@@ -55,13 +64,18 @@ def torch_qsa_mqa_prefill(
+     _validate_k(k)
+     if q.shape[-1] != k.shape[-1]:
+         raise ValueError("QSA query and key head dimensions must match")
++    keys = k.shape[0]
++    width = qsa_logits_width(keys)
++    # Pad the small key operand in the torch fallback, never the full logits.
++    if width != keys:
++        k = torch.nn.functional.pad(k, (0, 0, 0, 0, 0, width - keys))
+     scores = torch.einsum("mhd,nd->mnh", q.float(), k[:, 0].float())
+     logits = torch.relu(scores).sum(dim=-1) / (score_scale or math.sqrt(q.shape[-1]))
+     columns = torch.arange(k.shape[0], device=q.device).unsqueeze(0)
+     valid = (columns >= row_starts.to(q.device).reshape(-1, 1)) & (
+         columns < row_ends.to(q.device).reshape(-1, 1)
+     )
+-    return logits.masked_fill(~valid, -float("inf"))
++    return logits.masked_fill_(~valid, -float("inf"))[:, :keys]
+ 
+ 
+ def _validate_decode_inputs(
+@@ -108,12 +122,15 @@ def torch_qsa_mqa_decode(
+         positions >= context_lens.to(q.device).reshape(-1, 1), -float("inf")
+     )
+     logits = torch.full(
+-        (batch, max_model_len), -float("inf"), dtype=torch.float32, device=q.device
++        (batch, qsa_logits_width(max_model_len)),
++        -float("inf"),
++        dtype=torch.float32,
++        device=q.device,
+     )
+     copy_len = min(total, max_model_len)
+     if copy_len:
+         logits[:, :copy_len] = scores[:, :copy_len]
+-    return logits
++    return logits[:, :max_model_len]
+ 
+ 
+ # TileLang dtype names of the scoring-kernel operands. The logits stay fp32.
+@@ -175,12 +192,13 @@ if HAS_TILELANG:
+     ):
+         rows = T.dynamic("rows")
+         keys = T.dynamic("keys")
++        width = T.dynamic("width")
+ 
+         @T.prim_func
+         def kernel(
+             Q: T.Tensor([rows * heads, head_dim], dtype),  # type: ignore
+             K: T.Tensor([keys, head_dim], dtype),  # type: ignore
+-            Logits: T.Tensor([rows, keys], T.float32),  # type: ignore
++            Logits: T.Tensor([rows, width], T.float32),  # type: ignore
+             Starts: T.Tensor([rows], T.int32),  # type: ignore
+             Ends: T.Tensor([rows], T.int32),  # type: ignore
+         ):
+@@ -444,11 +462,23 @@ if HAS_TILELANG:
+         min_scored_len: int = 0,
+         threads: int = 128,
+         dtype: str = "bfloat16",
++        group_rows: int = 4,
++        score_heads: int = 4,
+     ):
+         GROUP = 64
+-        group_rows = 4
+-        score_heads = 4
+-        assert heads == 8
++        assert 0 < score_heads <= heads
++        cols = group_rows * score_heads
++        gemm_cols = ((cols + 7) // 8) * 8
++        q_shape = (
++            [group_rows, score_heads, head_dim]
++            if cols == gemm_cols
++            else [gemm_cols, head_dim]
++        )
++        # For 3x4 keep the fourth row in the MMA fragment but never store it.
++        direct = score_heads in (1, 2, 4) or score_heads % 8 == 0
++        score_rows = gemm_cols // score_heads if direct else group_rows
++        reduce_heads = score_heads if direct else ((score_heads + 7) // 8) * 8
++        check_rows = group_rows - 1 if _QSA_GROUPED_INDEXER else 0
+         assert GROUP % page_size == 0
+         sub_pages = GROUP // page_size
+         batch = T.dynamic("batch")
+@@ -469,28 +499,52 @@ if HAS_TILELANG:
+                 T.ceildiv(batch, group_rows), ctas_per_row, threads=threads
+             ) as (request, cta):
+                 row_base = request * group_rows
+-                q_shared = T.alloc_shared([group_rows, score_heads, head_dim], dtype)
+-                q_gemm = T.reshape(q_shared, (group_rows * score_heads, head_dim))
++                q_shared = T.alloc_shared(q_shape, dtype)
++                q_gemm = (
++                    T.reshape(q_shared, (gemm_cols, head_dim))
++                    if cols == gemm_cols
++                    else q_shared
++                )
+                 k_shared = T.alloc_shared([GROUP, head_dim], dtype)
+-                scores = T.alloc_fragment([GROUP, group_rows * score_heads], T.float32)
+-                scores_3d = T.reshape(scores, (GROUP, group_rows, score_heads))
+-                reduced = T.alloc_fragment([GROUP, group_rows], T.float32)
++                scores = T.alloc_fragment([GROUP, gemm_cols], T.float32)
++                if direct:
++                    scores_3d = T.reshape(scores, (GROUP, score_rows, score_heads))
++                else:
++                    # Irregular groups can cross MMA lanes. Repack via shared memory.
++                    staging = T.alloc_shared([GROUP, gemm_cols], T.float32)
++                    scores_3d = T.alloc_fragment(
++                        [GROUP, score_rows, reduce_heads], T.float32
++                    )
++                reduced = T.alloc_fragment([GROUP, score_rows], T.float32)
+                 context_len = T.alloc_var(T.int32)
+                 table_row = T.alloc_var(T.int32)
+                 # Graph verify rows share page prefixes and have increasing lengths.
+                 table_row = T.min(row_base + group_rows - 1, batch - 1)
+                 context_len = ContextLens[table_row]
++                # Pick a covering page prefix even if the final row is padding.
++                for qi in range(check_rows):
++                    if ContextLens[row_base + qi] > context_len:
++                        table_row = row_base + qi
++                        context_len = ContextLens[table_row]
+                 num_groups = T.ceildiv(context_len, GROUP)
+                 if context_len > min_scored_len and cta < num_groups:
+-                    T.copy(
+-                        Q[
+-                            row_base : row_base + group_rows,
+-                            0,
+-                            0:score_heads,
+-                            0:head_dim,
+-                        ],
+-                        q_shared,
+-                    )
++                    if cols < gemm_cols:
++                        for col, k in T.Parallel(gemm_cols, head_dim):
++                            if col < cols:
++                                row = row_base + col // score_heads
++                                q_gemm[col, k] = Q[row, 0, col % score_heads, k]
++                            else:
++                                q_gemm[col, k] = 0.0
++                    else:
++                        T.copy(
++                            Q[
++                                row_base : row_base + group_rows,
++                                0,
++                                0:score_heads,
++                                0:head_dim,
++                            ],
++                            q_shared,
++                        )
+                     for step in T.serial(T.ceildiv(num_groups - cta, ctas_per_row)):
+                         group = step * ctas_per_row + cta
+                         for sp in range(sub_pages):
+@@ -512,16 +566,27 @@ if HAS_TILELANG:
+                             clear_accum=True,
+                             policy=T.GemmWarpPolicy.FullCol,
+                         )
++                        if not direct:
++                            T.copy(scores, staging)
++                            for token, qi, h in T.Parallel(
++                                GROUP, score_rows, reduce_heads
++                            ):
++                                if h < score_heads:
++                                    scores_3d[token, qi, h] = staging[
++                                        token, qi * score_heads + h
++                                    ]
++                                else:
++                                    scores_3d[token, qi, h] = 0.0
+                         for token, qi, head in T.Parallel(
+-                            GROUP, group_rows, score_heads
++                            GROUP, score_rows, reduce_heads
+                         ):
+                             scores_3d[token, qi, head] = T.max(
+                                 scores_3d[token, qi, head], 0.0
+                             )
+                         T.reduce_sum(scores_3d, reduced, dim=2, clear=True)
+-                        for token, qi in T.Parallel(GROUP, group_rows):
++                        for token, qi in T.Parallel(GROUP, score_rows):
+                             position = group * GROUP + token
+-                            if row_base + qi < batch:
++                            if qi < group_rows:
+                                 if (
+                                     ContextLens[row_base + qi] > min_scored_len
+                                     and position < ContextLens[row_base + qi]
+@@ -547,18 +612,18 @@ def tilelang_qsa_mqa_prefill(
+     _validate_q(q)
+     _validate_k(k)
+     rows, keys = q.shape[0], k.shape[0]
++    width = qsa_logits_width(keys)
+     if not rows or not keys:
+-        logits = torch.zeros((rows, keys), dtype=torch.float32, device=q.device)
+-        return logits.masked_fill_(
+-            torch.ones_like(logits, dtype=torch.bool), -float("inf")
+-        )
++        return torch.empty((rows, width), dtype=torch.float32, device=q.device)[
++            :, :keys
++        ]
+     heads, head_dim = q.shape[1:]
+     block_q = max(1, 128 // heads)
+     padding = (-rows) % block_q
+     padded_rows = rows + padding
+     # A torch.cat of the padding rows would copy the whole [rows, keys] fp32 matrix,
+     # doubling the dominant prefill buffer; allocate pre-padded instead.
+-    logits = torch.zeros((padded_rows, keys), dtype=torch.float32, device=q.device)
++    logits = torch.zeros((padded_rows, width), dtype=torch.float32, device=q.device)
+     scoring_dtype = _scoring_dtype(q, k)
+     q_padded = q.to(scoring_dtype).contiguous()
+     starts = row_starts.to(device=q.device, dtype=torch.int32).contiguous()
+@@ -581,12 +646,11 @@ def tilelang_qsa_mqa_prefill(
+         starts,
+         ends,
+     )
+-    # A leading-dimension slice that retains every column is already
+-    # contiguous, so do not copy this large matrix again when removing padding.
++    # Keep the physical width for the contiguous TileLang mask kernel.
+     logits = logits[:rows]
+     logits.div_(score_scale or math.sqrt(head_dim))
+     _tilelang_qsa_mqa_mask_kernel()(logits, starts[:rows], ends[:rows])
+-    return logits
++    return logits[:, :keys]
+ 
+ 
+ # Key-split levels for the relative prefill kernel; few levels bound the
+@@ -617,11 +681,11 @@ def torch_qsa_mqa_prefill_relative(
+     and -inf elsewhere."""
+     full = torch_qsa_mqa_prefill(q, k, row_starts, row_ends, score_scale)
+     columns = row_starts.to(q.device).long().reshape(-1, 1) + torch.arange(
+-        width, device=q.device
++        qsa_logits_width(width), device=q.device
+     )
+     valid = columns < row_ends.to(q.device).long().reshape(-1, 1)
+     gathered = full.gather(1, columns.clamp(max=max(k.shape[0] - 1, 0)))
+-    return gathered.masked_fill(~valid, -float("inf"))
++    return gathered.masked_fill_(~valid, -float("inf"))[:, :width]
+ 
+ 
+ def tilelang_qsa_mqa_prefill_relative(
+@@ -647,16 +711,19 @@ def tilelang_qsa_mqa_prefill_relative(
+     _validate_k(k)
+     rows, keys = q.shape[0], k.shape[0]
+     width = max(int(width), 1)
++    padded_width = qsa_logits_width(width)
+     if not rows or not keys:
+         return torch.full(
+-            (rows, width), -float("inf"), dtype=torch.float32, device=q.device
+-        )
++            (rows, padded_width), -float("inf"), dtype=torch.float32, device=q.device
++        )[:, :width]
+     heads, head_dim = q.shape[1:]
+     block_q = max(1, 128 // heads)
+     block_n = 64
+     padding = (-rows) % block_q
+     padded_rows = rows + padding
+-    logits = torch.empty((padded_rows, width), dtype=torch.float32, device=q.device)
++    logits = torch.empty(
++        (padded_rows, padded_width), dtype=torch.float32, device=q.device
++    )
+     scoring_dtype = _scoring_dtype(q, k)
+     q_padded = q.to(scoring_dtype).contiguous()
+     starts = row_starts.to(device=q.device, dtype=torch.int32).contiguous()
+@@ -687,7 +754,7 @@ def tilelang_qsa_mqa_prefill_relative(
+     )
+     logits = logits[:rows]
+     logits.div_(score_scale or math.sqrt(head_dim))
+-    return logits
++    return logits[:, :width]
+ 
+ 
+ # CTAs per decode row: few enough levels to bound the TileLang specializations, and
+@@ -736,17 +803,13 @@ def tilelang_qsa_mqa_decode(
+             "TileLang QSA decode requires a compressed page size of "
+             f"8/16/32/64 (64-row GEMM sub-page packing), got {page_size}"
+         )
+-    if min_scored_len > 0:
+-        logits = torch.empty(
+-            (q.shape[0], max_model_len), dtype=torch.float32, device=q.device
+-        )
+-    else:
+-        logits = torch.full(
+-            (q.shape[0], max_model_len),
+-            -float("inf"),
+-            dtype=torch.float32,
+-            device=q.device,
+-        )
++    logits = torch.empty(
++        (q.shape[0], qsa_logits_width(max_model_len)),
++        dtype=torch.float32,
++        device=q.device,
++    )
++    if min_scored_len <= 0:
++        logits.fill_(-float("inf"))
+     # MI355X: four wavefronts per CTA (about 1.5x) and consecutive groups per CTA over
+     # a page-table-wide grid (bit-exact); other devices keep the kernel defaults. Two
+     # groups per CTA up to 48 rows, four above: measured fastest at each row count
+@@ -762,7 +825,7 @@ def tilelang_qsa_mqa_decode(
+         or not max_model_len
+         or (gfx95_launch and not page_table.shape[1])
+     ):
+-        return logits
++        return logits[:, :max_model_len]
+     # CUDA MMA accepts an eight-wide N dimension, while ROCm MFMA requires
+     # sixteen. Zero-padding preserves the weight-free head sum on both paths.
+     query_heads, head_dim = q.shape[1:]
+@@ -773,7 +836,23 @@ def tilelang_qsa_mqa_decode(
+     )
+     scoring_dtype = _scoring_dtype(q, k_cache)
+     q_kernel = q.to(scoring_dtype)
+-    if kernel_heads != query_heads:
++    score_heads = query_heads if num_query_heads is None else num_query_heads
++    grouped_verify = (
++        _QSA_GROUPED_INDEXER
++        and rows_per_request in (2, 3, 4, 8)
++        and q.shape[0] >= rows_per_request
++        and q.shape[0] % rows_per_request == 0
++        and 0 < score_heads <= query_heads
++        # Keep Q, K and any FP32 staging within 48 KiB per CTA.
++        and rows_per_request * score_heads <= (128 if score_heads % 8 == 0 else 64)
++        and head_dim <= 128
++        and head_dim % 32 == 0
++        and q.is_cuda
++        and not is_hip()
++    )
++    if grouped_verify:
++        kernel_heads = query_heads  # Fused projection may already have padded Q.
++    elif kernel_heads != query_heads:
+         q_kernel = torch.cat(
+             [
+                 q_kernel,
+@@ -781,8 +860,9 @@ def tilelang_qsa_mqa_decode(
+             ],
+             dim=1,
+         )
+-    use_grouped = (
+-        rows_per_request == 4
++    use_grouped = grouped_verify or (
++        not _QSA_GROUPED_INDEXER
++        and rows_per_request == 4
+         and 64 <= q.shape[0] <= 380
+         and q.shape[0] % 4 == 0
+         and (query_heads if num_query_heads is None else num_query_heads) == 4
+@@ -800,11 +880,16 @@ def tilelang_qsa_mqa_decode(
+     )
+     # The gfx95 launch ignores ctas_per_row (groups_per_cta sets the grid); fixed so it
+     # does not multiply the kernel specializations.
+-    ctas = (
+-        32
+-        if use_grouped
+-        else (1 if gfx95_launch else _decode_ctas_per_row(q.shape[0], q.device))
+-    )
++    if grouped_verify:
++        ctas = _decode_ctas_per_row(q.shape[0] // rows_per_request, q.device)
++        launch = dict(group_rows=rows_per_request, score_heads=score_heads)
++    else:
++        launch = gfx95_launch
++        ctas = (
++            32
++            if use_grouped
++            else (1 if gfx95_launch else _decode_ctas_per_row(q.shape[0], q.device))
++        )
+     kernel(
+         heads=kernel_heads,
+         head_dim=head_dim,
+@@ -812,7 +897,7 @@ def tilelang_qsa_mqa_decode(
+         ctas_per_row=ctas,
+         min_scored_len=min_scored_len,
+         dtype=_TILELANG_DTYPES[scoring_dtype],
+-        **gfx95_launch,
++        **launch,
+     )(
+         q_kernel.unsqueeze(1).contiguous(),
+         k_cache.to(scoring_dtype).contiguous(),
+@@ -821,7 +906,7 @@ def tilelang_qsa_mqa_decode(
+         logits,
+         float(score_scale or math.sqrt(head_dim)),
+     )
+-    return logits
++    return logits[:, :max_model_len]
+ 
+ 
+ def qsa_mqa_prefill(
+diff --git a/python/sglang/srt/layers/attention/qsa/qsa_indexer.py b/python/sglang/srt/layers/attention/qsa/qsa_indexer.py
+index 8913208b..f78d168f 100644
+--- a/python/sglang/srt/layers/attention/qsa/qsa_indexer.py
++++ b/python/sglang/srt/layers/attention/qsa/qsa_indexer.py
+@@ -8,6 +8,7 @@ import torch
+ import torch.nn.functional as F
+ 
+ from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
++from sglang.srt.layers.attention.dsa.dsa_topk_backend import topk_unfused_v2
+ from sglang.srt.layers.attention.qsa.kernel import (
+     average_pool_qsa_keys,
+     expand_qsa_block_indices,
+@@ -20,6 +21,7 @@ from sglang.srt.layers.attention.qsa.metadata import (
+ )
+ from sglang.srt.layers.attention.qsa.mqa import (
+     HAS_TILELANG,
++    qsa_logits_width,
+     qsa_mqa_decode,
+     qsa_mqa_prefill,
+     qsa_mqa_prefill_relative,
+@@ -37,10 +39,11 @@ from sglang.srt.layers.linear import ReplicatedLinear
+ from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
+ from sglang.srt.layers.rotary_embedding.utils import apply_rotary_emb
+ from sglang.srt.layers.utils.multi_platform import MultiPlatformOp
+-from sglang.srt.utils import is_npu
++from sglang.srt.utils import is_cuda, is_npu
+ from sglang.srt.utils.device import is_gfx95_supported
+ 
+ _is_npu = is_npu()
++_is_cuda = is_cuda()
+ 
+ # Cap on the fp32 [query_rows, compressed_keys] prefill logits workspace;
+ # top-k is per row, so tiling rows does not change the selection.
+@@ -51,7 +54,7 @@ def _qsa_prefill_row_chunk_size(rows: int, keys: int, heads: int) -> int:
+     if rows <= 0 or keys <= 0:
+         return max(rows, 1)
+     block_q = max(1, 128 // heads)
+-    bytes_per_row = keys * torch.float32.itemsize
++    bytes_per_row = qsa_logits_width(keys) * torch.float32.itemsize
+     max_padded_rows = max(block_q, _QSA_PREFILL_LOGITS_BUDGET_BYTES // bytes_per_row)
+     max_padded_rows = max(block_q, max_padded_rows // block_q * block_q)
+     return min(rows, max_padded_rows)
+@@ -604,12 +607,11 @@ class QSAIndexer(MultiPlatformOp):
+         defer_expansion: bool = False,
+         rows_per_request: int = 1,
+     ) -> torch.Tensor:
+-        # fast_topk (k = 512) writes 0..length-1 for rows that fit k without reading
+-        # their scores, and never reads past a row's length.
+-        use_fast_topk = (
++        # Ragged v2 selects every key on short rows without reading their scores.
++        use_topk_v2 = (
+             not _is_npu
+             and q.is_cuda
+-            and self.block_topk == 512
++            and (_is_cuda or self.block_topk == 512)
+             and not is_batch_invariant_mode_enabled()
+         )
+         logits = qsa_mqa_decode(
+@@ -618,21 +620,13 @@ class QSAIndexer(MultiPlatformOp):
+             compressed_page_table,
+             compressed_lengths,
+             max_model_len,
+-            min_scored_len=self.block_topk if use_fast_topk else 0,
++            min_scored_len=self.block_topk if use_topk_v2 else 0,
+             rows_per_request=rows_per_request,
+             num_query_heads=self.index_n_heads,
+         )
+-        if use_fast_topk:
+-            # Decode rows start at zero, so compressed lengths double as row lengths;
+-            # skip the generic zero-fill + subtract.
+-            from sglang.kernels.ops.attention.fast_topk import fast_topk
+-
+-            block_indices = fast_topk(
+-                logits,
+-                compressed_lengths.to(torch.int32),
+-                topk=self.block_topk,
+-                row_starts=None,
+-            )
++        if use_topk_v2:
++            # Decode rows start at zero, so compressed lengths double as row lengths.
++            block_indices = topk_unfused_v2(logits, compressed_lengths, self.block_topk)
+         else:
+             row_starts = torch.zeros_like(compressed_lengths, dtype=torch.int32)
+             block_indices = qsa_fast_topk(
+diff --git a/python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py b/python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py
+index 4136ad2b..e2143122 100644
+--- a/python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py
++++ b/python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py
+@@ -8,6 +8,7 @@ from __future__ import annotations
+ 
+ import logging
+ import math
++import os
+ from copy import copy
+ from functools import lru_cache
+ from typing import Dict, List, Optional, Tuple
+@@ -2024,8 +2025,40 @@ class QwenSparseAttnBackend(AttentionBackend):
+             v_scales=kv_scales[1],
+         )
+         q_contig = q.contiguous()
++        max_q = max(extend_lens, default=1)
+         output = None
+-        if is_fresh_unpadded:
++        if os.getenv("SGLANG_QSA_CUDA_CHUNKED_PREFILL") == "1":
++            from sglang.kernels.ops.attention.sparse_gqa_prefill_sm120 import (
++                can_use_sparse_gqa_prefill_chunked,
++                sparse_gqa_prefill_chunked,
++            )
++            from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
++
++            if (
++                not is_batch_invariant_mode_enabled()
++                and can_use_sparse_gqa_prefill_chunked(
++                    q_contig,
++                    packed_k,
++                    packed_v,
++                    max_q,
++                    topk_indices,
++                    cu_seqlens_q,
++                    cu_seqlens_k,
++                    sequence_lens_tensor,
++                )
++            ):
++                output = sparse_gqa_prefill_chunked(
++                    q_contig,
++                    packed_k,
++                    packed_v,
++                    topk_indices,
++                    cu_seqlens_q,
++                    cu_seqlens_k,
++                    sequence_lens_tensor,
++                    layer.scaling,
++                    max_q=max_q,
++                )
++        if output is None and is_fresh_unpadded:
+             from sglang.kernels.ops.attention.sparse_gqa_prefill_sm120 import (
+                 can_use_sparse_gqa_prefill_sm120,
+                 sparse_gqa_prefill_sm120,
+@@ -2062,6 +2095,7 @@ class QwenSparseAttnBackend(AttentionBackend):
+                 cu_seqlens_k,
+                 sequence_lens_tensor,
+                 layer.scaling,
++                max_q=max_q,
+             )
+         return self._pad_extend_output(output, num_output_rows)
+ 
+diff --git a/python/sglang/srt/layers/hyperconnection.py b/python/sglang/srt/layers/hyperconnection.py
+index b642351c..847a2639 100644
+--- a/python/sglang/srt/layers/hyperconnection.py
++++ b/python/sglang/srt/layers/hyperconnection.py
+@@ -26,6 +26,40 @@ from sglang.srt.utils import is_gfx95_supported, is_hip, is_npu
+ from sglang.srt.utils.aiter import use_aiter
+ 
+ _HC_EARLY_GATE_MODE = os.getenv("SGLANG_HC_EARLY_GATE_MODE", "0")
++_HC_APPLY_NORM_MIN_ROWS = int(os.getenv("SGLANG_HC_APPLY_NORM_MIN_ROWS", "0"))
++_HC_MIX_TILE_SPEC = os.getenv("SGLANG_HC_MIX_TILE_ROWS", "0")
++
++
++@lru_cache(maxsize=8)
++def _l2_cache_bytes(device_index: int) -> int:
++    return int(torch.cuda.get_device_properties(device_index).L2_cache_size)
++
++
++def _should_apply_norm(residual: torch.Tensor) -> bool:
++    if _HC_EARLY_GATE_MODE == "apply_norm":
++        return True
++    if _HC_EARLY_GATE_MODE != "auto":
++        return False
++    if _HC_APPLY_NORM_MIN_ROWS > 0:
++        return residual.shape[0] >= _HC_APPLY_NORM_MIN_ROWS
++    return residual.nbytes > (_l2_cache_bytes(residual.device.index) // 2)
++
++
++def _mix_tile_rows(x: torch.Tensor) -> int:
++    if _HC_MIX_TILE_SPEC in ("", "0", "off", "false"):
++        return 0
++    if _HC_MIX_TILE_SPEC == "auto":
++        # Keep [tile, HC*HS] gate + x_slice comfortably inside L2 (<= L2 / 2).
++        row_bytes = x.shape[-1] * x.element_size()
++        if row_bytes <= 0:
++            return 0
++        target = _l2_cache_bytes(x.device.index) // (4 * row_bytes)
++        # Round down to power-of-two in [512, 4096] for consistent cuBLAS GEMM tiling.
++        tile = 512
++        while tile * 2 <= target and tile < 4096:
++            tile *= 2
++        return tile
++    return int(_HC_MIX_TILE_SPEC)
+ _use_aiter = use_aiter()
+ _is_npu = is_npu()
+ _is_hip = is_hip()
+@@ -356,7 +390,20 @@ class GatedResidual(nn.Module):
+         # Disable torch.compile on NPU; NPU graph capture remains unchanged.
+         # TODO: Re-enable after both fresh-cache and cached-restart tests pass
+         # on NPU with compatible dependencies.
++        def _mix_up_compute(
++            lowrank_act: torch.Tensor,
++            x_slice: torch.Tensor,
++            input_mix_weight_up: torch.Tensor,
++            hc: int,
++            hs: int,
++        ) -> torch.Tensor:
++            w = torch.sigmoid(F.linear(lowrank_act, input_mix_weight_up)).unflatten(
++                -1, (hc, hs)
++            )
++            return (w * x_slice.unflatten(-1, (hc, hs))).mean(dim=-2)
++
+         self._mix_compute = torch.compile(_mix_compute, disable=_is_npu)
++        self._mix_up_compute = torch.compile(_mix_up_compute, disable=_is_npu)
+         self._combine_compute = torch.compile(_combine_compute, disable=_is_npu)
+ 
+     def _flydsl_mix_ok(self) -> bool:
+@@ -628,15 +675,44 @@ class GatedResidual(nn.Module):
+                 self.hidden_size,
+             ).to(self.params_dtype)
+         else:
+-            mixed_input = self._mix_compute(
+-                hyper_input_normed,
+-                self.input_mix_weight_down.weight,
+-                self.input_mix_weight_up.weight,
+-                self.hc_count,
+-                self.hidden_size,
+-            ).to(self.params_dtype)
++            tile_rows = (
++                _mix_tile_rows(hyper_input_normed)
++                if (
++                    hyper_input_normed.is_cuda
++                    and hyper_input_normed.ndim == 2
++                    and not is_batch_invariant_mode_enabled()
++                )
++                else 0
++            )
++            if tile_rows > 0 and hyper_input_normed.shape[0] > 2 * tile_rows:
++                rows = hyper_input_normed.shape[0]
++                lowrank_act = F.silu(
++                    F.linear(hyper_input_normed, self.input_mix_weight_down.weight)
++                    / self.hc_count
++                )
++                mixed_input = hyper_input_normed.new_empty(
++                    (rows, self.hidden_size), dtype=self.params_dtype
++                )
++                w_up = self.input_mix_weight_up.weight
++                for s in range(0, rows, tile_rows):
++                    e = min(s + tile_rows, rows)
++                    mixed_input[s:e] = self._mix_up_compute(
++                        lowrank_act[s:e],
++                        hyper_input_normed[s:e],
++                        w_up,
++                        self.hc_count,
++                        self.hidden_size,
++                    ).to(self.params_dtype)
++            else:
++                mixed_input = self._mix_compute(
++                    hyper_input_normed,
++                    self.input_mix_weight_down.weight,
++                    self.input_mix_weight_up.weight,
++                    self.hc_count,
++                    self.hidden_size,
++                ).to(self.params_dtype)
+             if (
+-                _HC_EARLY_GATE_MODE in ("apply", "apply_norm")
++                _HC_EARLY_GATE_MODE in ("apply", "apply_norm", "auto")
+                 and self._use_combine and self._jit_combine_ok
+                 and not (_is_hip or _is_npu or self._fused_hc_ok)
+                 and hyper_input_normed.ndim == 2
+@@ -705,7 +781,7 @@ class GatedResidual(nn.Module):
+             return self.combine(block_output, residuals), None
+         if isinstance(partials, _EarlyExactGate):
+             if (
+-                _HC_EARLY_GATE_MODE == "apply_norm"
++                _should_apply_norm(hyper_input)
+                 and next_norm is not None
+                 and next_norm.group_size == self.hidden_size
+                 and next_norm.weight.shape == (self.hc_count * self.hidden_size,)

@@ -40,7 +40,8 @@ Options:
                              fp8  -> fp8_peak_balanced
                              bf16 -> bf16_heretic_v3
   --profile NAME           Explicit profile from configs/launch_profiles.json:
-                             fp8_throughput_peak   (17.7K tok/s concurrent, B=896, MTP-2)
+                             fp8_throughput_peak   (18.4K tok/s concurrent, B=896, MTP-2)
+                             fp8_throughput_sla    (continuous & long-ctx SLA, 37x lower P5 ITL p99)
                              fp8_throughput_lowlat (17.5K tok/s low-lat, B=704, MTP-3)
                              fp8_peak_balanced     (solo/interactive/128K default, Radix ON)
                              fp8_solo_extreme      (b=1 block_size=10 peak)
@@ -278,17 +279,19 @@ upload_artifacts() {
   remote_exec_ssh "${SESSION_NAME}" "mkdir -p ${REMOTE_ROOT}"
 
   local items=()
-  for d in kernels configs patches benchmarks experiments_b; do
+  for d in kernels configs patches benchmarks; do
     if [[ -d "${PROJECT_ROOT}/${d}" ]]; then
       items+=("${d}")
     fi
   done
+  if [[ -f "${PROJECT_ROOT}/experiments_b/bench_high_batch.py" ]]; then
+    items+=("experiments_b/bench_high_batch.py")
+  fi
 
   local ctl_sock="/tmp/qwen4-colab-${SESSION_NAME}.ctl"
   COPYFILE_DISABLE=1 tar -C "${PROJECT_ROOT}" --no-xattrs \
     --exclude='__pycache__' --exclude='*.pyc' \
     --exclude='benchmarks/results' --exclude='benchmarks/experiment_log.json' \
-    --exclude='experiments_b/results' \
     -czf - "${items[@]}" 2>/dev/null | \
     ssh -S "${ctl_sock}" -o LogLevel=ERROR root@colab "tar -xzf - -C ${REMOTE_ROOT}"
   log_info "Synced to ${REMOTE_ROOT}: ${items[*]}"

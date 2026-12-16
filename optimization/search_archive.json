@@ -1,5 +1,5 @@
 {
-  "updated_utc": "2026-12-16T07:50:45.249600+00:00",
+  "updated_utc": "2026-12-16T10:55:06.895576+00:00",
   "hardware": {
     "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition (G4 SM120)",
     "live_stream_bw_gbs": 1459.0,
@@ -7,7 +7,7 @@
     "sm_count": 188,
     "pcie_gen5_gbs": 64.0
   },
-  "num_ingested_runs": 52,
+  "num_ingested_runs": 69,
   "pareto_front_rank0": [
     "final_frozen_peak_g4_localhost",
     "iter21_cand02_hc_fp8_cand01_fp8_v3",
@@ -23,7 +23,7 @@
       "best_batch": 2739.98,
       "stagnated": false,
       "roofline_headroom_prior": 0.55,
-      "ucb_score": 0.5429
+      "ucb_score": 0.5499
     },
     "B": {
       "name": "Island B: Speculative Decoding & Algorithmic Escape",
@@ -32,7 +32,7 @@
       "best_batch": 2713.42,
       "stagnated": false,
       "roofline_headroom_prior": 0.82,
-      "ucb_score": 0.7284
+      "ucb_score": 0.7354
     },
     "C": {
       "name": "Island C: Chinese-Lab Paper & OSS Breakthroughs",
@@ -41,7 +41,7 @@
       "best_batch": 2722.58,
       "stagnated": false,
       "roofline_headroom_prior": 0.65,
-      "ucb_score": 0.9606
+      "ucb_score": 0.9776
     },
     "D": {
       "name": "Island D: Multi-Objective Pareto Runtime & Memory Search",
@@ -50,16 +50,16 @@
       "best_batch": 2722.96,
       "stagnated": false,
       "roofline_headroom_prior": 0.72,
-      "ucb_score": 0.9206
+      "ucb_score": 0.9291
     },
     "E": {
       "name": "Island E (R3-5): >5,000 tok/s SM120 Tensor Core High-Concurrency",
-      "trials": 21,
+      "trials": 38,
       "best_b1": null,
-      "best_batch": 17658.4,
+      "best_batch": 28079.6,
       "stagnated": false,
       "roofline_headroom_prior": 0.99,
-      "ucb_score": 0.6524
+      "ucb_score": 0.6339
     }
   },
   "map_elites": {
@@ -124,13 +124,13 @@
       "quality_verdict": "PASS"
     },
     "high_batch_peak_5k__vram_gt80g": {
-      "label": "R3_17_P1_Dont_do_it_again",
-      "iteration": 220,
+      "label": "R4_6_P3/P5/P1_Dont_do_it_again",
+      "iteration": 238,
       "island": "E",
-      "score": 17658.4,
+      "score": 28079.6,
       "b1_realistic_mean": null,
       "b1_realistic_max": null,
-      "batch_peak_tok_s": 17658.4,
+      "batch_peak_tok_s": 28079.6,
       "itl_p95_ms": null,
       "vram_peak_gib": null,
       "quality_verdict": "PASS"
@@ -335,7 +335,7 @@
       "rollback_cmd": "SGLANG_SM120_ADAPTIVE_BATCH_BYPASS=0",
       "rationale": "GO for unified profile (Generality 5/5): Lets ONE server keep fast W=8 DFlash2 at b=1 while bypassing spec at high-batch low-accept prose.",
       "generality_score": 5.0,
-      "ucb_score": 22.86
+      "ucb_score": 22.93
     },
     {
       "proposal_id": "R3_AC_OFFLINE_ORACLE_WIDTH_AND_TREE_GATE",
@@ -364,7 +364,7 @@
       "rollback_cmd": "python3 optimization/round3_candidates/r3ac_offline_oracle_gate/patch_dflash_trace_dumper.py --revert",
       "rationale": "GO (Generality 5/5 for R3-A, 3.5/5 for R3-C): 5-minute offline exact theorem proof over real DFlash2 CandidateSelector logits across all 8 domains gates both R3-A & R3-C with zero wasted kernel hours!",
       "generality_score": 4.5,
-      "ucb_score": 21.66
+      "ucb_score": 21.72
     },
     {
       "proposal_id": "R3_M2_HIGH_BATCH_5K_AND_TMA_MOE",
@@ -393,7 +393,7 @@
       "rollback_cmd": "Restore Round 2 triton_3_9_0 JSONs",
       "rationale": "VERIFIED WIN IN BATON 1 (Generality 5/5): Evolved up/down JSONs hit 84.6% peak STREAM (634.9-804.9us microbench; live serving 437us/L!). USE_TMA=False beat True across all M on Triton 3.9.0; Basin 5A hit 7,973 steady and Basin 5E-clean hit 11,034.1 tok/s steady (KL=0.000000)!",
       "generality_score": 5.0,
-      "ucb_score": 52.82
+      "ucb_score": 52.67
     },
     {
       "proposal_id": "P02_PCIE_GEN5_PLE_OFFLOAD_AB",
@@ -422,7 +422,7 @@
       "rollback_cmd": "Re-add --no-ple-offload-embedding flag",
       "rationale": "COMPLETED in Iter 17! 554.82 tok/s mean (+3.6 vs Iter 16B!), 799.69 peak, 2,723 b=64 synthetic, 68.29 GiB VRAM (zero Gen5 penalty!).",
       "generality_score": 4.0,
-      "ucb_score": 45.87
+      "ucb_score": 46.01
     },
     {
       "proposal_id": "R3_BOMB1_QSA_FP4_SINGLEPASS",
@@ -451,7 +451,7 @@
       "rollback_cmd": "SGLANG_QSA_FP4_SINGLEPASS=0",
       "rationale": "VERIFIED MASSIVE WIN IN BATON 2 (Generality 5/5): Collapsed QSA 10L from 25.8% -> 2.9% (193.7us/L @ B=704!), lifting MTP-3 B=448 +2,639 tok/s (11,034->13,673) and MTP-2 d=3 B=704 to 15,104.3 tok/s steady with KL=0.000000!",
       "generality_score": 5.0,
-      "ucb_score": 40.49
+      "ucb_score": 40.35
     },
     {
       "proposal_id": "R3_BOMB2B_GDN_LAZY_FOLD",
@@ -480,7 +480,7 @@
       "rollback_cmd": "SGLANG_GDN_REPLAYSSM_LAZY_FOLD=0",
       "rationale": "VERIFIED BIGGEST BATON 1 WIN (Generality 5/5): 256-step FP64 gate PASS (max 0.0090 vs stock eager 0.0150 \u2014 2-3x MORE accurate!), saving -9.16ms (B=256 W=8), -11.93ms (B=384 W=4), -15.20ms (B=384 W=6), -19.02ms/step (B=448 W=4) live on SM120, and KL=0.000000 end-to-end!",
       "generality_score": 5.0,
-      "ucb_score": 28.77
+      "ucb_score": 28.62
     },
     {
       "proposal_id": "R3_BOMB2_GDN_PR55489_SM120",
@@ -509,7 +509,7 @@
       "rollback_cmd": "SGLANG_SM120_GDN_ACTIVE_ROW_COMMIT=0 SGLANG_OPT_KEEP_GREEDY_BF16_LOGITS=0",
       "rationale": "VERIFIED WIN IN BATON 1 (Generality 4.5/5): Bitwise equal eager+graph on SM120; CUDA d=4 conv + zero-FP32 greedy logits (-2.67ms / -2.00GB @ M=2048); combined w/ BOMB #2B hit 11,034.1 tok/s steady w/ KL=0.000000!",
       "generality_score": 4.5,
-      "ucb_score": 21.6
+      "ucb_score": 21.46
     },
     {
       "proposal_id": "P07_DENSE_AND_LMHEAD_FP8_W8A16_GEMV",
@@ -538,7 +538,7 @@
       "rollback_cmd": "SGLANG_SM120_FP8_GEMV_ENABLE=0",
       "rationale": "COMPLETED in Iter 16B! 467.2 -> 551.2 tok/s (+18.0%), peak 796.6 tok/s, p95 cITL 7.75ms, quality PASS (pseudo_ppl 1.2242 better than Iter 12C!).",
       "generality_score": 4.0,
-      "ucb_score": 16.55
+      "ucb_score": 16.6
     },
     {
       "proposal_id": "R3_P1_MTP3_D4_L32_BASIN",
@@ -567,7 +567,7 @@
       "rollback_cmd": "--speculative-num-steps 2 --speculative-num-draft-tokens 3",
       "rationale": "BATON 3 R3_13 IN FLIGHT: With R3_08/R3_10a/R3_11/R3_12 deleting d=4's former FP32-logit, Marlin-draft, QSA-meta, and conv-scatter penalties, MTP-3 d=4 + L=32 targets breaking 18K-19K+ bit-exact!",
       "generality_score": 5.0,
-      "ucb_score": 14.44
+      "ucb_score": 14.29
     },
     {
       "proposal_id": "P01_HOST_FREE_GLUE_AND_DFLASH_OPTS",
@@ -596,7 +596,36 @@
       "rollback_cmd": "python3 optimization/candidates/cand01_host_free_glue_and_runtime_opts/patch_fa4_draft_glue.py --revert",
       "rationale": "COMPLETED in Iter 18! 554.82 -> 564.17 tok/s mean (+9.35 tok/s bit-exact!), 814.03 tok/s peak (broke 800!), 3,987.7 realistic b=64, 68.35 GiB VRAM, bit-identical quality PASS!",
       "generality_score": 4.0,
-      "ucb_score": 13.11
+      "ucb_score": 13.17
+    },
+    {
+      "proposal_id": "R4_W3C_QSA_CUDA_CHUNKED_PREFILL",
+      "island": "E",
+      "title": "Universal SM80-SM120 0-Bit-Diff CUDA Chunked/Extend QSA Sparse Prefill (W3 v3)",
+      "provenance": "[Original Universal: optimization/round4_candidates/r4_w3c_qsa_cuda_chunked_prefill/]",
+      "status": "COMPLETED",
+      "target_hotspot": "_sparse_gqa_chunk_prefill Chunks 2-4 (408.5 ms / 16.4% of 64K prefill)",
+      "exposed_ms_target": 408.5,
+      "expected_step_delta_ms": [
+        -190.0,
+        -121.0
+      ],
+      "expected_b1_delta_pct": [
+        0.0,
+        0.0
+      ],
+      "expected_batch_delta_pct": [
+        8.0,
+        11.1
+      ],
+      "expected_vram_delta_gib": 0.0,
+      "effort_min": 25,
+      "risk": "ZERO_BIT_EXACT",
+      "candidate_path": "optimization/round4_candidates/r4_w3c_qsa_cuda_chunked_prefill/",
+      "rollback_cmd": "SGLANG_QSA_CUDA_CHUNKED_PREFILL=0",
+      "rationale": "COMPLETED in R4_6! 0/367,005,696 bit diffs (KL=0.000000, 21,975/21,976 sparse multi-chunk!). Replaced sorted tile-union (KL=0.0303) with pure SM80+ CUDA cu_seqlens_k+kv_lens extension; 64K prefill 25.4K->28.1K (+10.5%, -250 ms stacked), 116K 24.9K->27.6K (+11.1%, -478 ms), B=896 wall broke 15,063-15,090 tok/s!",
+      "generality_score": 5.0,
+      "ucb_score": 11.57
     },
     {
       "proposal_id": "R3_P1_MTP2_GDN_BOOST",
@@ -625,7 +654,36 @@
       "rollback_cmd": "python3 -B optimization/round3_candidates/r3_p1_mtp2_gdn_boost/patch_mtp2_gdn_boost.py --revert",
       "rationale": "VERIFIED BATON 3 R3_07 + R3_12 WIN (Generality 5/5, KL=0.000000): _ACTIVE_ROW_MAX_BATCH=1024 landed in R3_07 (15,104 tok/s) and kS=3 CUDA conv landed in R3_12 (16,707.1 tok/s, conv_kernel<true,3> 3.202 ms); kS=8 ready for Stage P4 b=1 DFlash2 W=8!",
       "generality_score": 5.0,
-      "ucb_score": 10.34
+      "ucb_score": 10.19
+    },
+    {
+      "proposal_id": "R4_W6B_HC_L2_TILED_MIX_AUTO_NORM",
+      "island": "E",
+      "title": "Universal SM80-SM120 L2-Tiled cuBLAS HC Mix (>2*tile_rows) + Auto Apply-Norm",
+      "provenance": "[Original Universal: optimization/round4_candidates/r4_w6b_hc_l2_tiled_mix/]",
+      "status": "COMPLETED",
+      "target_hotspot": "HC prefill L2 thrash (460.2 ms / 18.5% of 64K prefill)",
+      "exposed_ms_target": 460.2,
+      "expected_step_delta_ms": [
+        -116.0,
+        -100.0
+      ],
+      "expected_b1_delta_pct": [
+        0.0,
+        0.0
+      ],
+      "expected_batch_delta_pct": [
+        5.0,
+        7.0
+      ],
+      "expected_vram_delta_gib": 0.0,
+      "effort_min": 20,
+      "risk": "ZERO_BIT_EXACT",
+      "candidate_path": "optimization/round4_candidates/r4_w6b_hc_l2_tiled_mix/",
+      "rollback_cmd": "SGLANG_HC_MIX_TILE_ROWS=0 SGLANG_HC_EARLY_GATE_MODE=apply",
+      "rationale": "COMPLETED in R4_4c/R4_6! 0/33.5M bit diffs (KL=0.000000, max_abs_lp_diff=0.0). Replaced Triton hc_mix_prefill (KL=0.0512) with exact cuBLAS L2-resident tiling; -103 ms @ 64K, -268 ms @ 116K, +6.3% @ 8K, 0 decode regression.",
+      "generality_score": 5.0,
+      "ucb_score": 9.63
     },
     {
       "proposal_id": "R3_P1_QSA_META_BOUND",
@@ -654,7 +712,7 @@
       "rollback_cmd": "SGLANG_QSA_BOUND_GRAPH_META=0",
       "rationale": "VERIFIED BATON 3 R3_11 WIN (Generality 5/5, KL=0.000000): Paired with zero-copy out=logits_buffer in Fp8DraftLmHeadMethod, lifted B=704 15,994.2 -> 16,240.3 mean / 16,299.7 peak (+246.1 tok/s); trace confirmed _qsa_graph_row_metadata 0.922ms -> <0.03ms and memcpy128 0.891ms -> 0.000ms!",
       "generality_score": 5.0,
-      "ucb_score": 9.38
+      "ucb_score": 9.24
     },
     {
       "proposal_id": "R3_P1_LAZY_CONV_COMMIT",
@@ -683,7 +741,7 @@
       "rollback_cmd": "SGLANG_GDN_LAZY_CONV_COMMIT=0",
       "rationale": "VERIFIED BATON 3 R3_12 MASSIVE WIN (Generality 5/5, KL=0.000000): Pushed B=704 16,240.3 -> 16,695.3 mean / 16,707.1 peak steady (+455.0 tok/s, 13,878 wall, 14,016 dec, 24/24 canaries, 0/96 contam, 0 extra VRAM)! Fresh trace confirmed 114.116 -> 109.591 ms (-4.525 ms), scatter/prepare -> 0!",
       "generality_score": 5.0,
-      "ucb_score": 8.9
+      "ucb_score": 8.75
     },
     {
       "proposal_id": "R3_CGRAPH_GREEDY_BF16_LOGITS",
@@ -712,7 +770,7 @@
       "rollback_cmd": "SGLANG_OPT_BF16_GRAPH_LOGITS_BUFFER=0",
       "rationale": "VERIFIED BATON 3 R3_08 WIN (Generality 5/5): Native BF16 GraphSharedOutput logits buffer pushed B=704 15,104.3 -> 15,604.6 tok/s steady (+500.3 tok/s, 13,093-13,147 wall), KL=0.000000 (1,325/1,325), mixed-temp/penalty/logprob PASS, 0/96 contam, +2.0 GiB VRAM freed!",
       "generality_score": 5.0,
-      "ucb_score": 8.88
+      "ucb_score": 8.73
     },
     {
       "proposal_id": "R3_P1_DRAFT_LMHEAD_FAST",
@@ -741,7 +799,36 @@
       "rollback_cmd": "SGLANG_SM120_DRAFT_LM_HEAD_MODE=marlin",
       "rationale": "VERIFIED BATON 3 R3_10a + R3_11 WIN (Generality 5/5): FP8 TC smashed 16K (15,604.6 -> 15,994.2 mean / 16,002 peak, +389.6 tok/s, KL=0.000000), and companion patch_fp8_out_buffer.py deleted all 0.891 ms memcpy128 in R3_11!",
       "generality_score": 5.0,
-      "ucb_score": 8.61
+      "ucb_score": 8.46
+    },
+    {
+      "proposal_id": "R4_W4_QSA_GROUPED_INDEXER",
+      "island": "E",
+      "title": "Universal SM80-SM120 Grouped QSA FP8 Indexer (Bomb #1B: d in {2,3,4,8}, all B)",
+      "provenance": "[Original Universal: optimization/round4_candidates/r4_w4_qsa_grouped_indexer/]",
+      "status": "COMPLETED",
+      "target_hotspot": "tilelang_qsa_mqa_decode (locked to cap==(10,7), d==4, 64<=rows<=380)",
+      "exposed_ms_target": 1.86,
+      "expected_step_delta_ms": [
+        -1.24,
+        -0.47
+      ],
+      "expected_b1_delta_pct": [
+        0.0,
+        2.0
+      ],
+      "expected_batch_delta_pct": [
+        1.0,
+        5.0
+      ],
+      "expected_vram_delta_gib": 0.0,
+      "effort_min": 30,
+      "risk": "ZERO_BIT_EXACT",
+      "candidate_path": "optimization/round4_candidates/r4_w4_qsa_grouped_indexer/",
+      "rollback_cmd": "SGLANG_QSA_GROUPED_INDEXER=0",
+      "rationale": "COMPLETED in R4_2a/R4_6! 0 bit diffs across all 60+ shapes; 1.88x @ d=3 64K, 3.14x @ d=8 64K, 4.79x @ B=896 512; P5 16x28K indexer crushed to 0.165 ms/step (0.8%).",
+      "generality_score": 5.0,
+      "ucb_score": 7.74
     },
     {
       "proposal_id": "R3_P1_HC_EARLY_GATE",
@@ -770,7 +857,36 @@
       "rollback_cmd": "SGLANG_HC_EARLY_GATE_MODE=0",
       "rationale": "VERIFIED BATON 3 R3_17 WIN (Generality 5/5, 100% Universal SM80-SM120, KL=0.000000): Pushed B=896 17,348.6 -> 17,658.4 mean / 17,706.6 peak steady (+309.8 tok/s, 14,628.5 wall, 14,938.6 dec, 24/24 canaries, 0/96 contam)! Trace confirmed hc_inject_gate_exact 0.996ms + hc_combine_apply_exact 3.614ms = 4.610ms (-1.84ms saved); cleared for upstream pr09!",
       "generality_score": 5.0,
-      "ucb_score": 7.69
+      "ucb_score": 7.55
+    },
+    {
+      "proposal_id": "R4_W5B_GDN_INLINE_PREFOLD_V2",
+      "island": "E",
+      "title": "Universal SM80-SM120 Zero-Spill 2-Launch Split GDN Inline Pre-Fold (W5 v2)",
+      "provenance": "[Original Universal: optimization/round4_candidates/r4_w5b_gdn_inline_prefold_nospill/]",
+      "status": "COMPLETED",
+      "target_hotspot": "gdn_replayssm_compact_commit_tiled_kernel (9.553 ms/step @ B=896)",
+      "exposed_ms_target": 9.553,
+      "expected_step_delta_ms": [
+        -3.44,
+        -2.0
+      ],
+      "expected_b1_delta_pct": [
+        0.0,
+        0.0
+      ],
+      "expected_batch_delta_pct": [
+        3.8,
+        4.5
+      ],
+      "expected_vram_delta_gib": 0.0,
+      "effort_min": 45,
+      "risk": "ZERO_BIT_EXACT",
+      "candidate_path": "optimization/round4_candidates/r4_w5b_gdn_inline_prefold_nospill/",
+      "rollback_cmd": "SGLANG_GDN_INLINE_PREFOLD=0",
+      "rationale": "COMPLETED in R4_3b/R4_6! 16-decimal bit-exact (0 diffs, KL=0.000000, max_abs_lp_diff=0.0). Gate 1 -3.438 ms/step @ B=896 L=16 D=3 & +1.997 ms/step @ L=32 D=4 (+8.29 ms swing vs W5 v1). E2E B=896 hit 18,375.2-18,429.0 tok/s steady (+694-782 tok/s vs R3 hardened!).",
+      "generality_score": 5.0,
+      "ucb_score": 7.17
     },
     {
       "proposal_id": "R3_M1_SM120_FP8_ALL_M_DENSE",
@@ -799,7 +915,7 @@
       "rollback_cmd": "SGLANG_SM120_FP8_DENSE_HIGH_M_ENABLE=0",
       "rationale": "MEASURED & REJECTED IN BATON 1: W8A8 activation quantization failed teacher-forced parity (KL=0.0694 > 0.015, top1=95.62% < 96%) AND dropped MTP-3 acceptance length 2.825 -> 2.708 (-4.1%), yielding only +2.8% net tok/s. Keep HIGH_M_ENABLE=0 (100% bit-exact BF16 dense at M>16)!",
       "generality_score": 5.0,
-      "ucb_score": 7.18
+      "ucb_score": 7.03
     },
     {
       "proposal_id": "P03_SM120_HC_BOUNDARY_FP8_W8A16",
@@ -828,7 +944,7 @@
       "rollback_cmd": "SGLANG_SM120_HC_FP8_ENABLE=0",
       "rationale": "COMPLETED in Iter 21! ALL-TIME RECORD: 564.17 -> 578.36 tok/s mean (+14.2 tok/s, +111.2 / +23.8% over Iter 12C!), peak 802.12, 8K=399.9, 61K=384.0, b=64=2,731 synth, 68.35 GiB VRAM, quality PASS (KL=0.01470 LOWER than Iter 18!).",
       "generality_score": 4.0,
-      "ucb_score": 6.5
+      "ucb_score": 6.55
     },
     {
       "proposal_id": "R3_B_DRAFT_5L_NVFP4",
@@ -857,7 +973,7 @@
       "rollback_cmd": "N/A (skipped by Gate 1)",
       "rationale": "NO-GO (Gate 1 + Verifier verified via safetensors range header): saves at most 112.6 MB = 77.2us; any >=1.1% AL dip is net negative.",
       "generality_score": 3.0,
-      "ucb_score": 6.04
+      "ucb_score": 6.09
     },
     {
       "proposal_id": "R3_P1_MOE_SILU_FP8_FUSE",
@@ -886,7 +1002,7 @@
       "rollback_cmd": "N/A (discarded at Gate 1 \u2014 purge in P7)",
       "rationale": "DISCARDED AT #127 GATE 1 (R3_12_g1): 0/8.65M bit-exact, but intermediate_cache2 fits in SM120 128 MB L2 so savings were only -0.188 ms/step (< 1.0 ms threshold). Zero E2E restart wasted; purge dir in Stage P7!",
       "generality_score": 5.0,
-      "ucb_score": 5.64
+      "ucb_score": 5.5
     },
     {
       "proposal_id": "R3_GDN_VERIFY_SM120_TUNE",
@@ -915,7 +1031,7 @@
       "rollback_cmd": "N/A (purge in P7)",
       "rationale": "MEASURED CEILING: Stock kernel already runs 1,143 GB/s on SM120 (+0.06ms ceiling). Skipped; purge in Stage P7.",
       "generality_score": 5.0,
-      "ucb_score": 5.3
+      "ucb_score": 5.15
     },
     {
       "proposal_id": "R3_P1_HC_COMBINE_NORM_EXACT",
@@ -944,7 +1060,7 @@
       "rollback_cmd": "N/A (discarded at Gate 1 \u2014 purge in P7)",
       "rationale": "DISCARDED AT #127 GATE 1: Verified 0 bit diffs on real SM120 across every shape, but M=2112 was 1.002x cold / 0.935x realistic because out is already L2-hot while Phase 1 still read cold normed_residual + added register pressure. Zero E2E restart wasted; directly pinpointed winning R3_P1_HC_EARLY_GATE design! Purge dir in P7.",
       "generality_score": 5.0,
-      "ucb_score": 5.22
+      "ucb_score": 5.07
     },
     {
       "proposal_id": "R3_P1_HC_FUSE",
@@ -973,7 +1089,7 @@
       "rollback_cmd": "REVERTED in R3_09 (purge in P7)",
       "rationale": "REVERTED IN R3_09: Joint [W_down;W_inject] + Triton tl.sum/tl.rsqrt caused 1-ULP diffs -> MoE router tie-flips (KL=0.0540, top1=95.8%). Replaced by 0-bit-diff CUDA R3_P1_HC_COMBINE_NORM_EXACT; purge dir in Stage P7!",
       "generality_score": 5.0,
-      "ucb_score": 5.22
+      "ucb_score": 5.07
     },
     {
       "proposal_id": "R3_D1_SWAPAB_MOE_V4_B1",
@@ -1002,7 +1118,7 @@
       "rollback_cmd": "N/A (skipped by Gate 1)",
       "rationale": "NO-GO (Gate 1 physical STREAM roofline proof): gate_up reads 2x down's weights (915us -> 1,827us floor vs 1,794us already achieved). Redirected MoE effort to R3-M2 high-batch TMA Triton MoE!",
       "generality_score": 3.0,
-      "ucb_score": 4.48
+      "ucb_score": 4.54
     },
     {
       "proposal_id": "P04_GPU_SUFFIX_HYBRID_DRAFTER",
@@ -1031,7 +1147,7 @@
       "rollback_cmd": "REVERTED cleanly after Iter 19",
       "rationale": "MEASURED & REJECTED in Iter 19: unit test, Dirac KL=0.0, and quality gate all PASSED (11us microbench), but min_match=6 overrode stronger DFlash2 proposals on fresh single-turn JSON boilerplate (553.0 vs 564.2 mean, b=32 1,985 vs 2,089). Cleanly reverted; keep out of default stack (purge before freeze!).",
       "generality_score": 4.0,
-      "ucb_score": 1.46
+      "ucb_score": 1.52
     }
   ],
   "tpe_runtime_suggestions": [
@@ -3276,6 +3392,658 @@
         "stage": "P1",
         "change": "SGLANG_HC_EARLY_GATE_MODE=apply",
         "delta": "+309.8"
+      },
+      "source_file": "optimization/decision.tsv"
+    },
+    {
+      "run_id": "R3_18",
+      "iteration": 221,
+      "label": "R3_18_P1_Do_it_less",
+      "island": "E",
+      "provenance": "[Round 3 P1 / Do_it_less] MTP-3 d=4 B=704 L=32 + HC_EARLY_GATE",
+      "notes": "MTP-3 d=4 B=704 L=32 + HC_EARLY_GATE + tok=1 detok=1 + ctx=128K showdown vs MTP-2 B=896 L=16 | 2-run range 17510-17538 steady (13971-13996 wall, AL=2.82, TTFT p95 2984ms, ITL p95 387ms, 538W); lower latency option while R3_17 MTP-2 B=896 wins peak steady (+134) & wall (+645)!",
+      "precision": "fp8",
+      "generality_score": 5.0,
+      "b1_realistic_mean": null,
+      "b1_realistic_max": null,
+      "b1_short_tok_s": null,
+      "b1_32k_tok_s": null,
+      "batch_b32_tok_s": null,
+      "batch_b64_tok_s": null,
+      "batch_b128_tok_s": null,
+      "batch_b256_tok_s": null,
+      "batch_b384_tok_s": null,
+      "batch_b512_tok_s": 17524.2,
+      "batch_peak_tok_s": 17524.2,
+      "ttft_ms": null,
+      "itl_p95_ms": null,
+      "vram_peak_gib": null,
+      "ram_peak_gb": null,
+      "tok_per_chunk": null,
+      "spec_al": null,
+      "quality_verdict": "PASS",
+      "quality_fail_reasons": [],
+      "feasible": true,
+      "pareto_rank": 999,
+      "crowding_distance": 0.0,
+      "knobs": {
+        "stage": "P1",
+        "change": "MTP-3 d=4 B=704 L=32 + HC_EARLY_GATE",
+        "delta": "-134.2"
+      },
+      "source_file": "optimization/decision.tsv"
+    },
+    {
+      "run_id": "R3_19a",
+      "iteration": 222,
+      "label": "R3_19a_P2_Dont_do_it",
+      "island": "E",
+      "provenance": "[Round 3 P2 / Dont_do_it] --disable-prefill-cuda-graph chunk=16384",
+      "notes": "Disable 4.86GB prefill CUDA graphs + chunk=16384 + max_prefill=32768 + stream=8 on B=896 | Freed +2.73GB net VRAM (5.61GB free, 33.6s boot) & exposed 83.7K tok/s eager prefill vs 29K tok=1 bottleneck, but max_prefill=32768 paused admission at 814/896",
+      "precision": "fp8",
+      "generality_score": 5.0,
+      "b1_realistic_mean": null,
+      "b1_realistic_max": null,
+      "b1_short_tok_s": null,
+      "b1_32k_tok_s": null,
+      "batch_b32_tok_s": null,
+      "batch_b64_tok_s": null,
+      "batch_b128_tok_s": null,
+      "batch_b256_tok_s": null,
+      "batch_b384_tok_s": null,
+      "batch_b512_tok_s": 11949.1,
+      "batch_peak_tok_s": 11949.1,
+      "ttft_ms": null,
+      "itl_p95_ms": null,
+      "vram_peak_gib": null,
+      "ram_peak_gb": null,
+      "tok_per_chunk": null,
+      "spec_al": null,
+      "quality_verdict": "PASS",
+      "quality_fail_reasons": [],
+      "feasible": false,
+      "pareto_rank": 999,
+      "crowding_distance": 0.0,
+      "knobs": {
+        "stage": "P2",
+        "change": "--disable-prefill-cuda-graph chunk=16384",
+        "delta": "-2670.3"
+      },
+      "source_file": "optimization/decision.tsv"
+    },
+    {
+      "run_id": "R3_19c",
+      "iteration": 223,
+      "label": "R3_19c_P2_Do_it_less",
+      "island": "E",
+      "provenance": "[Round 3 P2 / Do_it_less] no-prefill-cg mem=0.895 chunk=10240 tok=3",
+      "notes": "No prefill graph + mem_frac=0.895 (609K KV) + chunk=10240 + tok=3 detok=1 + stream=8 @ B=896 | New peak wall 14728.4 (wall/steady 84.0%), TTFT p50/p95 2197/3487ms (-270ms), 33s boot, 3.24GB free VRAM; note stream=8 doubled ITL p95 (780ms -> keep stream=4!)",
+      "precision": "fp8",
+      "generality_score": 5.0,
+      "b1_realistic_mean": null,
+      "b1_realistic_max": null,
+      "b1_short_tok_s": null,
+      "b1_32k_tok_s": null,
+      "batch_b32_tok_s": null,
+      "batch_b64_tok_s": null,
+      "batch_b128_tok_s": null,
+      "batch_b256_tok_s": null,
+      "batch_b384_tok_s": null,
+      "batch_b512_tok_s": 14706.6,
+      "batch_peak_tok_s": 14706.6,
+      "ttft_ms": null,
+      "itl_p95_ms": null,
+      "vram_peak_gib": null,
+      "ram_peak_gb": null,
+      "tok_per_chunk": null,
+      "spec_al": null,
+      "quality_verdict": "PASS",
+      "quality_fail_reasons": [],
+      "feasible": true,
+      "pareto_rank": 999,
+      "crowding_distance": 0.0,
+      "knobs": {
+        "stage": "P2",
+        "change": "no-prefill-cg mem=0.895 chunk=10240 tok=3",
+        "delta": "+87.2"
+      },
+      "source_file": "optimization/decision.tsv"
+    },
+    {
+      "run_id": "R3_20",
+      "iteration": 225,
+      "label": "R3_20_P4/P5_Dont_do_it",
+      "island": "E",
+      "provenance": "[Round 3 P4/P5 / Dont_do_it] R3 backport on DFlash2 W=8",
+      "notes": "Backport universal R3 wins (BF16 logits, QSA B4/meta, CUDA verify conv, HC_EARLY_GATE, ctx=128K, tok=1) to DFlash2 W=8 fp8_peak_balanced | Zero b=1 regression (585.1 mean / 812.2 peak, TTFT 38.7ms, p95 cITL 7.41ms), 61K ctx 454.7 (+24%), 116K ctx 411.2 (mean 380.8), 1.50M FP4 KV (+53%), Radix b=64 3973 dec tok/s!",
+      "precision": "fp8",
+      "generality_score": 5.0,
+      "b1_realistic_mean": null,
+      "b1_realistic_max": null,
+      "b1_short_tok_s": null,
+      "b1_32k_tok_s": null,
+      "batch_b32_tok_s": null,
+      "batch_b64_tok_s": null,
+      "batch_b128_tok_s": null,
+      "batch_b256_tok_s": null,
+      "batch_b384_tok_s": null,
+      "batch_b512_tok_s": 585.1,
+      "batch_peak_tok_s": 585.1,
+      "ttft_ms": null,
+      "itl_p95_ms": null,
+      "vram_peak_gib": null,
+      "ram_peak_gb": null,
+      "tok_per_chunk": null,
+      "spec_al": null,
+      "quality_verdict": "PASS",
+      "quality_fail_reasons": [],
+      "feasible": true,
+      "pareto_rank": 999,
+      "crowding_distance": 0.0,
+      "knobs": {
+        "stage": "P4/P5",
+        "change": "R3 backport on DFlash2 W=8",
+        "delta": "-1.1"
+      },
+      "source_file": "optimization/decision.tsv"
+    },
+    {
+      "run_id": "R3_FINAL",
+      "iteration": 226,
+      "label": "R3_FINAL_P7_Dont_do_it",
+      "island": "E",
+      "provenance": "[Round 3 P7 / Dont_do_it] fp8_throughput_peak B=896 L=16",
+      "notes": "FROZEN CHAMPION fp8_throughput_peak: R3_17 + no prefill graph + mem=0.90 (685K KV) + chunk=10240 + tok=2 detok=1 + stream=4 | ALL-TIME PEAK 17717.2 steady (17674.8 mean, 3.724x vs R2), 14718.5 wall (4.11x), 14987.7 dec, TTFT 2244/3575ms, ITL p95 481ms, 33s boot, 3.42GB free VRAM, 516W (34.3 tok/s/W), 0.000000 drift vs I23 & 1.0039x PPL vs BF16-KV I0!",
+      "precision": "fp8",
+      "generality_score": 5.0,
+      "b1_realistic_mean": null,
+      "b1_realistic_max": null,
+      "b1_short_tok_s": null,
+      "b1_32k_tok_s": null,
+      "batch_b32_tok_s": null,
+      "batch_b64_tok_s": null,
+      "batch_b128_tok_s": null,
+      "batch_b256_tok_s": null,
+      "batch_b384_tok_s": null,
+      "batch_b512_tok_s": 17674.8,
+      "batch_peak_tok_s": 17674.8,
+      "ttft_ms": null,
+      "itl_p95_ms": null,
+      "vram_peak_gib": null,
+      "ram_peak_gb": null,
+      "tok_per_chunk": null,
+      "spec_al": null,
+      "quality_verdict": "PASS",
+      "quality_fail_reasons": [],
+      "feasible": true,
+      "pareto_rank": 999,
+      "crowding_distance": 0.0,
+      "knobs": {
+        "stage": "P7",
+        "change": "fp8_throughput_peak B=896 L=16",
+        "delta": "+16.4"
+      },
+      "source_file": "optimization/decision.tsv"
+    },
+    {
+      "run_id": "R4_0",
+      "iteration": 227,
+      "label": "R4_0_P3/P5/P2_baseline",
+      "island": "E",
+      "provenance": "[Round 3 P3/P5/P2 / baseline] bench_prefill_longctx.py baseline",
+      "notes": "Round 4 clean baseline on live frozen fp8_throughput_peak (stream=4, chunk=10240, pdi=0) | P3 8K/32K/64K/116K=26.6/25.7/25.4/24.9K tok/s; P5 16x32K=1152 dec (ITL p99 13.55s), 64x8K=3717 dec (ITL p99 14.24s); P2 B896 steady=17557 wall=14562 (83.0%) ITL p50/p99=262/532ms; C512 cont=11975/11533 (96.3%) ITL p99=495ms",
+      "precision": "fp8",
+      "generality_score": 5.0,
+      "b1_realistic_mean": null,
+      "b1_realistic_max": null,
+      "b1_short_tok_s": null,
+      "b1_32k_tok_s": null,
+      "batch_b32_tok_s": null,
+      "batch_b64_tok_s": null,
+      "batch_b128_tok_s": null,
+      "batch_b256_tok_s": null,
+      "batch_b384_tok_s": null,
+      "batch_b512_tok_s": 25414.5,
+      "batch_peak_tok_s": 25414.5,
+      "ttft_ms": null,
+      "itl_p95_ms": null,
+      "vram_peak_gib": null,
+      "ram_peak_gb": null,
+      "tok_per_chunk": null,
+      "spec_al": null,
+      "quality_verdict": "PASS",
+      "quality_fail_reasons": [],
+      "feasible": true,
+      "pareto_rank": 999,
+      "crowding_distance": 0.0,
+      "knobs": {
+        "stage": "P3/P5/P2",
+        "change": "bench_prefill_longctx.py baseline",
+        "delta": "-"
+      },
+      "source_file": "optimization/decision.tsv"
+    },
+    {
+      "run_id": "R4_1a",
+      "iteration": 228,
+      "label": "R4_1a_P2_Dont_do_it",
+      "island": "E",
+      "provenance": "[Round 3 P2 / Dont_do_it] --stream-interval 1",
+      "notes": "Lower --stream-interval 4 -> 1 on fp8_throughput_peak (flush SSE every decode step instead of every 2 steps) | 2.0x lower ITL p50 & p99 across ALL B (B256 113.7ms, B512 172.4ms, B896 267.6ms; C512 cont 299.2ms vs 494.8ms) with ZERO throughput drop (B896 steady 17709.7, wall 14571.9)!",
+      "precision": "fp8",
+      "generality_score": 5.0,
+      "b1_realistic_mean": null,
+      "b1_realistic_max": null,
+      "b1_short_tok_s": null,
+      "b1_32k_tok_s": null,
+      "batch_b32_tok_s": null,
+      "batch_b64_tok_s": null,
+      "batch_b128_tok_s": null,
+      "batch_b256_tok_s": null,
+      "batch_b384_tok_s": null,
+      "batch_b512_tok_s": 267.6,
+      "batch_peak_tok_s": 267.6,
+      "ttft_ms": null,
+      "itl_p95_ms": null,
+      "vram_peak_gib": null,
+      "ram_peak_gb": null,
+      "tok_per_chunk": null,
+      "spec_al": null,
+      "quality_verdict": "PASS",
+      "quality_fail_reasons": [],
+      "feasible": true,
+      "pareto_rank": 999,
+      "crowding_distance": 0.0,
+      "knobs": {
+        "stage": "P2",
+        "change": "--stream-interval 1",
+        "delta": "-264.4ms"
+      },
+      "source_file": "optimization/decision.tsv"
+    },
+    {
+      "run_id": "R4_1b",
+      "iteration": 229,
+      "label": "R4_1b_P2_Dont_do_it",
+      "island": "E",
+      "provenance": "[Round 3 P2 / Dont_do_it] --stream-interval 1 --prefill-decode-interval 1",
+      "notes": "Add --prefill-decode-interval 1 with --stream-interval 1 (interleave decode during long prefills) | 2.89x lower continuous ITL p99 (C256 134.7ms, C512 171.0ms, W/S 100.6%!) & 33.5x lower P5 long-ctx ITL p99 (64x8K 14242->425.7ms, 16x32K 13554->425.9ms) at -0.4% burst wall!",
+      "precision": "fp8",
+      "generality_score": 5.0,
+      "b1_realistic_mean": null,
+      "b1_realistic_max": null,
+      "b1_short_tok_s": null,
+      "b1_32k_tok_s": null,
+      "batch_b32_tok_s": null,
+      "batch_b64_tok_s": null,
+      "batch_b128_tok_s": null,
+      "batch_b256_tok_s": null,
+      "batch_b384_tok_s": null,
+      "batch_b512_tok_s": 171.0,
+      "batch_peak_tok_s": 171.0,
+      "ttft_ms": null,
+      "itl_p95_ms": null,
+      "vram_peak_gib": null,
+      "ram_peak_gb": null,
+      "tok_per_chunk": null,
+      "spec_al": null,
+      "quality_verdict": "PASS",
+      "quality_fail_reasons": [],
+      "feasible": true,
+      "pareto_rank": 999,
+      "crowding_distance": 0.0,
+      "knobs": {
+        "stage": "P2",
+        "change": "--stream-interval 1 --prefill-decode-interval 1",
+        "delta": "-323.8ms"
+      },
+      "source_file": "optimization/decision.tsv"
+    },
+    {
+      "run_id": "R4_2_w3g1",
+      "iteration": 230,
+      "label": "R4_2_w3g1_P3_Cheaper",
+      "island": "E",
+      "provenance": "[Round 3 P3 / Cheaper] r4_w3_qsa_fp4_paged_prefill v1",
+      "notes": "Gate-1 microbench: Triton software-dequant in-place FP4 paged QSA prefill + 8-row tile-union | Discarded at #127 Gate 1: cut unpack 2.16GB->0B but Triton software FP4 bit-unpack ran 0.61x slower (807.8 vs 492.2ms @ 64K); profiling full 32K prefill next!",
+      "precision": "fp8",
+      "generality_score": 5.0,
+      "b1_realistic_mean": null,
+      "b1_realistic_max": null,
+      "b1_short_tok_s": null,
+      "b1_32k_tok_s": null,
+      "batch_b32_tok_s": null,
+      "batch_b64_tok_s": null,
+      "batch_b128_tok_s": null,
+      "batch_b256_tok_s": null,
+      "batch_b384_tok_s": null,
+      "batch_b512_tok_s": 807.8,
+      "batch_peak_tok_s": 807.8,
+      "ttft_ms": null,
+      "itl_p95_ms": null,
+      "vram_peak_gib": null,
+      "ram_peak_gb": null,
+      "tok_per_chunk": null,
+      "spec_al": null,
+      "quality_verdict": "UNMEASURED",
+      "quality_fail_reasons": [],
+      "feasible": false,
+      "pareto_rank": 999,
+      "crowding_distance": 0.0,
+      "knobs": {
+        "stage": "P3",
+        "change": "r4_w3_qsa_fp4_paged_prefill v1",
+        "delta": "+315.6ms"
+      },
+      "source_file": "optimization/decision.tsv"
+    },
+    {
+      "run_id": "R4_3a",
+      "iteration": 231,
+      "label": "R4_3a_P1_Dont_do_it_again",
+      "island": "E",
+      "provenance": "[Round 3 P1 / Dont_do_it_again] r4_w5_gdn_inline_prefold + stream=1",
+      "notes": "W5 Zero-race inline GDN pre-fold (SGLANG_GDN_INLINE_PREFOLD=1, L=16 D=3, 0 extra VRAM) + --stream-interval 1 | SHATTERED 18K BIT-EXACT! 2-run range 18152-18194.5 steady (3.824x vs R2!), 14846.3 wall (15251.3 dec), ITL p95 134.8ms (3.57x lower!), 24/24 canaries, 0/96 contam, 93.7GiB VRAM!",
+      "precision": "fp8",
+      "generality_score": 5.0,
+      "b1_realistic_mean": null,
+      "b1_realistic_max": null,
+      "b1_short_tok_s": null,
+      "b1_32k_tok_s": null,
+      "batch_b32_tok_s": null,
+      "batch_b64_tok_s": null,
+      "batch_b128_tok_s": null,
+      "batch_b256_tok_s": null,
+      "batch_b384_tok_s": null,
+      "batch_b512_tok_s": 18173.4,
+      "batch_peak_tok_s": 18173.4,
+      "ttft_ms": null,
+      "itl_p95_ms": null,
+      "vram_peak_gib": null,
+      "ram_peak_gb": null,
+      "tok_per_chunk": null,
+      "spec_al": null,
+      "quality_verdict": "PASS",
+      "quality_fail_reasons": [],
+      "feasible": true,
+      "pareto_rank": 999,
+      "crowding_distance": 0.0,
+      "knobs": {
+        "stage": "P1",
+        "change": "r4_w5_gdn_inline_prefold + stream=1",
+        "delta": "+526.2"
+      },
+      "source_file": "optimization/decision.tsv"
+    },
+    {
+      "run_id": "R4_2a",
+      "iteration": 232,
+      "label": "R4_2a_P3/P5/P1_Dont_do_it_again",
+      "island": "E",
+      "provenance": "[Round 3 P3/P5/P1 / Dont_do_it_again] #58151 + #10741 + W4 + W5 + stream=1",
+      "notes": "Stack universal #58151 QSA top-k v2 + #10741 skewed GDN CP + W4 grouped QSA FP8 indexer (SGLANG_QSA_GROUPED_INDEXER=1) onto R4_3a | New peak B896 wall 14952.8 (steady 18003, ITL p50/p99 127.7/256.5ms = 2.07x lower!), P5 64x8K steady +89 (3806), P3 8K/64K/116K +1-2% (26.9/25.6/25.0K); profiling 64K prefill next!",
+      "precision": "fp8",
+      "generality_score": 5.0,
+      "b1_realistic_mean": null,
+      "b1_realistic_max": null,
+      "b1_short_tok_s": null,
+      "b1_32k_tok_s": null,
+      "batch_b32_tok_s": null,
+      "batch_b64_tok_s": null,
+      "batch_b128_tok_s": null,
+      "batch_b256_tok_s": null,
+      "batch_b384_tok_s": null,
+      "batch_b512_tok_s": 14952.8,
+      "batch_peak_tok_s": 14952.8,
+      "ttft_ms": null,
+      "itl_p95_ms": null,
+      "vram_peak_gib": null,
+      "ram_peak_gb": null,
+      "tok_per_chunk": null,
+      "spec_al": null,
+      "quality_verdict": "PASS",
+      "quality_fail_reasons": [],
+      "feasible": true,
+      "pareto_rank": 999,
+      "crowding_distance": 0.0,
+      "knobs": {
+        "stage": "P3/P5/P1",
+        "change": "#58151 + #10741 + W4 + W5 + stream=1",
+        "delta": "+390.4 wall"
+      },
+      "source_file": "optimization/decision.tsv"
+    },
+    {
+      "run_id": "R4_3b",
+      "iteration": 233,
+      "label": "R4_3b_P1_Dont_do_it_again",
+      "island": "E",
+      "provenance": "[Round 3 P1 / Dont_do_it_again] W5v2 + W4 + #58151 + #10741 + stream=1",
+      "notes": "W5 v2 no-spill inline GDN prefold (r4_w5b_gdn_inline_prefold_nospill, zero h0 re-read + eliminates L=32 spill) | NEW ALL-TIME PEAK 18375.2 steady (2-run mean 18340.9 = +693.7 vs R3 hardened, 3.855x vs R2!), 14978.8 wall (15373.3 dec), ITL p95 131.9ms (3.65x lower!), max_abs_lp_diff=0.0!",
+      "precision": "fp8",
+      "generality_score": 5.0,
+      "b1_realistic_mean": null,
+      "b1_realistic_max": null,
+      "b1_short_tok_s": null,
+      "b1_32k_tok_s": null,
+      "batch_b32_tok_s": null,
+      "batch_b64_tok_s": null,
+      "batch_b128_tok_s": null,
+      "batch_b256_tok_s": null,
+      "batch_b384_tok_s": null,
+      "batch_b512_tok_s": 18340.9,
+      "batch_peak_tok_s": 18340.9,
+      "ttft_ms": null,
+      "itl_p95_ms": null,
+      "vram_peak_gib": null,
+      "ram_peak_gb": null,
+      "tok_per_chunk": null,
+      "spec_al": null,
+      "quality_verdict": "PASS",
+      "quality_fail_reasons": [],
+      "feasible": true,
+      "pareto_rank": 999,
+      "crowding_distance": 0.0,
+      "knobs": {
+        "stage": "P1",
+        "change": "W5v2 + W4 + #58151 + #10741 + stream=1",
+        "delta": "+167.5 steady"
+      },
+      "source_file": "optimization/decision.tsv"
+    },
+    {
+      "run_id": "R4_4a",
+      "iteration": 234,
+      "label": "R4_4a_P3/P1_Dont_do_it_again",
+      "island": "E",
+      "provenance": "[Round 3 P3/P1 / Dont_do_it_again] W6 tri_mix + auto",
+      "notes": "W6 hc_mix_prefill (MIN_ROWS=64 honest parity) + HC_EARLY_GATE_MODE=auto | Honest MIN_ROWS=64 parity FAIL (KL=0.0534->0.0512 even w/ RM=2 7/309K diffs; 82L cuBLAS-vs-Triton tl.dot flips 256-expert MoE routers) + slowed B896 steady -87.5 (18253); discarded hc_mix_prefill, kept 0-bit-diff HC_EARLY_GATE_MODE=auto!",
+      "precision": "fp8",
+      "generality_score": 5.0,
+      "b1_realistic_mean": null,
+      "b1_realistic_max": null,
+      "b1_short_tok_s": null,
+      "b1_32k_tok_s": null,
+      "batch_b32_tok_s": null,
+      "batch_b64_tok_s": null,
+      "batch_b128_tok_s": null,
+      "batch_b256_tok_s": null,
+      "batch_b384_tok_s": null,
+      "batch_b512_tok_s": 27242.7,
+      "batch_peak_tok_s": 27242.7,
+      "ttft_ms": null,
+      "itl_p95_ms": null,
+      "vram_peak_gib": null,
+      "ram_peak_gb": null,
+      "tok_per_chunk": null,
+      "spec_al": null,
+      "quality_verdict": "FAIL",
+      "quality_fail_reasons": [
+        "FAIL(0.0512)"
+      ],
+      "feasible": false,
+      "pareto_rank": 999,
+      "crowding_distance": 0.0,
+      "knobs": {
+        "stage": "P3/P1",
+        "change": "W6 tri_mix + auto",
+        "delta": "+1827.7 (64K)"
+      },
+      "source_file": "optimization/decision.tsv"
+    },
+    {
+      "run_id": "R4_4b",
+      "iteration": 235,
+      "label": "R4_4b_P3/P5_Do_it_less",
+      "island": "E",
+      "provenance": "[Round 3 P3/P5 / Do_it_less] W3v2 + W6 auto",
+      "notes": "W3 v2 BF16 tile-union QSA prefill (r4_w3b, 4,32,1) + W6 auto + chunk=16384 | Massive P3 gain (64K 28.3K +11.3%, 116K 28.1K +12.9%, 4x8K 30.2K +12%) & B896 peak 18436.9, BUT ascending block-union sort vs score-ordered fast_topk_v2 caused 26-45% 1-ULP shift -> KL=0.0303 (>0.015) on 256-expert MoE + CAP constexpr JIT stalls; replacing w/ 0-bit-diff W3 v3 CUDA chunked prefill!",
+      "precision": "fp8",
+      "generality_score": 5.0,
+      "b1_realistic_mean": null,
+      "b1_realistic_max": null,
+      "b1_short_tok_s": null,
+      "b1_32k_tok_s": null,
+      "batch_b32_tok_s": null,
+      "batch_b64_tok_s": null,
+      "batch_b128_tok_s": null,
+      "batch_b256_tok_s": null,
+      "batch_b384_tok_s": null,
+      "batch_b512_tok_s": 28290.8,
+      "batch_peak_tok_s": 28290.8,
+      "ttft_ms": null,
+      "itl_p95_ms": null,
+      "vram_peak_gib": null,
+      "ram_peak_gb": null,
+      "tok_per_chunk": null,
+      "spec_al": null,
+      "quality_verdict": "FAIL",
+      "quality_fail_reasons": [
+        "FAIL(0.0303)"
+      ],
+      "feasible": false,
+      "pareto_rank": 999,
+      "crowding_distance": 0.0,
+      "knobs": {
+        "stage": "P3/P5",
+        "change": "W3v2 + W6 auto",
+        "delta": "+2875.8 (64K)"
+      },
+      "source_file": "optimization/decision.tsv"
+    },
+    {
+      "run_id": "R4_4c",
+      "iteration": 236,
+      "label": "R4_4c_P3_Dont_do_it_again",
+      "island": "E",
+      "provenance": "[Round 3 P3 / Dont_do_it_again] W6b tile=auto + auto",
+      "notes": "W6b L2-tiled cuBLAS HC mix (r4_w6b_hc_l2_tiled_mix, 0 bit diffs) + HC_EARLY_GATE_MODE=auto | 0 bit diffs (KL=0.000000, max_abs_lp_diff=0.0)! P3: 8K 28.2K (+6.3%), 64K 26.4K (-103ms), 116K 26.3K (-268ms), 4x8K 28.8K (+6.8%), skewed 28.0K (+5.3%); tighten guard to rows > 2*tile_rows so B=896 M=2688 stays untouched!",
+      "precision": "fp8",
+      "generality_score": 5.0,
+      "b1_realistic_mean": null,
+      "b1_realistic_max": null,
+      "b1_short_tok_s": null,
+      "b1_32k_tok_s": null,
+      "batch_b32_tok_s": null,
+      "batch_b64_tok_s": null,
+      "batch_b128_tok_s": null,
+      "batch_b256_tok_s": null,
+      "batch_b384_tok_s": null,
+      "batch_b512_tok_s": 26425.2,
+      "batch_peak_tok_s": 26425.2,
+      "ttft_ms": null,
+      "itl_p95_ms": null,
+      "vram_peak_gib": null,
+      "ram_peak_gb": null,
+      "tok_per_chunk": null,
+      "spec_al": null,
+      "quality_verdict": "PASS",
+      "quality_fail_reasons": [],
+      "feasible": true,
+      "pareto_rank": 999,
+      "crowding_distance": 0.0,
+      "knobs": {
+        "stage": "P3",
+        "change": "W6b tile=auto + auto",
+        "delta": "+1010.2 (64K)"
+      },
+      "source_file": "optimization/decision.tsv"
+    },
+    {
+      "run_id": "R4_5",
+      "iteration": 237,
+      "label": "R4_5_P3/P1_Dont_do_it_again",
+      "island": "E",
+      "provenance": "[Round 3 P3/P1 / Dont_do_it_again] W7 + tightened W6b",
+      "notes": "W7 fused silu_mul_fp8_quant (r4_w7) + tightened W6b (rows > 2*tile_rows) + chunk=10240 | Tightened W6b (>2*tile_rows) restored B896 to 18429 peak / 15090 wall / 93.7GiB VRAM, but W7 0.09% FP8 div-rounding ties caused KL=0.0575 (>0.015) across 41 MoE layers -> reverted W7 (kept tightened W6b)!",
+      "precision": "fp8",
+      "generality_score": 5.0,
+      "b1_realistic_mean": null,
+      "b1_realistic_max": null,
+      "b1_short_tok_s": null,
+      "b1_32k_tok_s": null,
+      "batch_b32_tok_s": null,
+      "batch_b64_tok_s": null,
+      "batch_b128_tok_s": null,
+      "batch_b256_tok_s": null,
+      "batch_b384_tok_s": null,
+      "batch_b512_tok_s": 18383.3,
+      "batch_peak_tok_s": 18383.3,
+      "ttft_ms": null,
+      "itl_p95_ms": null,
+      "vram_peak_gib": null,
+      "ram_peak_gb": null,
+      "tok_per_chunk": null,
+      "spec_al": null,
+      "quality_verdict": "FAIL",
+      "quality_fail_reasons": [
+        "FAIL(0.0575)"
+      ],
+      "feasible": false,
+      "pareto_rank": 999,
+      "crowding_distance": 0.0,
+      "knobs": {
+        "stage": "P3/P1",
+        "change": "W7 + tightened W6b",
+        "delta": "+42.4 steady / +111 wall"
+      },
+      "source_file": "optimization/decision.tsv"
+    },
+    {
+      "run_id": "R4_6",
+      "iteration": 238,
+      "label": "R4_6_P3/P5/P1_Dont_do_it_again",
+      "island": "E",
+      "provenance": "[Round 3 P3/P5/P1 / Dont_do_it_again] W3v3 + W6b + W5v2 + W4 + stream=1",
+      "notes": "Stack 0-bit-diff W3 v3 CUDA chunked QSA prefill (r4_w3c, SM80-SM120) + tightened W6b (>2*tile) + W5 v2 + W4 + stream=1 | ALL-ZERO-BIT-DIFF! KL=0.000000 (max_abs_lp_diff=0.0), 21975/21976 sparse multi-chunk! P3: 8K 28.1K, 32K 28.1K (+9.6%), 64K 28.1K (+10.5%, -250ms), 116K 27.6K (+11.1%, -478ms), skewed 28.9K (+8.7%)! B896: 18369.9 steady, 15063.3 wall (BROKE 15K WALL BIT-EXACT!), ITL p95 133.2ms!",
+      "precision": "fp8",
+      "generality_score": 5.0,
+      "b1_realistic_mean": null,
+      "b1_realistic_max": null,
+      "b1_short_tok_s": null,
+      "b1_32k_tok_s": null,
+      "batch_b32_tok_s": null,
+      "batch_b64_tok_s": null,
+      "batch_b128_tok_s": null,
+      "batch_b256_tok_s": null,
+      "batch_b384_tok_s": null,
+      "batch_b512_tok_s": 28079.6,
+      "batch_peak_tok_s": 28079.6,
+      "ttft_ms": null,
+      "itl_p95_ms": null,
+      "vram_peak_gib": null,
+      "ram_peak_gb": null,
+      "tok_per_chunk": null,
+      "spec_al": null,
+      "quality_verdict": "PASS",
+      "quality_fail_reasons": [],
+      "feasible": true,
+      "pareto_rank": 999,
+      "crowding_distance": 0.0,
+      "knobs": {
+        "stage": "P3/P5/P1",
+        "change": "W3v3 + W6b + W5v2 + W4 + stream=1",
+        "delta": "+2664.6 (64K) / +2752 (116K)"
       },
       "source_file": "optimization/decision.tsv"
     }

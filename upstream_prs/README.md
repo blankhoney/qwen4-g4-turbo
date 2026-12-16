@@ -1,8 +1,8 @@
 # Upstream PR Package (`sgl-project/sglang`)
 
-> **Scope & Portability Policy:** Only **universal cross-GPU algorithmic optimizations** (SM80–SM120 safe, dynamic hardware queries, zero single-GPU quirk hacks) plus pure SGLang device-named Triton config JSONs (`pr02`, zero runtime code) are packaged here. Every patch is verified bit-exact (`KL = 0.000000`), deduplicated against open upstream PRs, `ruff` + `git apply --check` clean, uses registered `Envs` flags (zero raw `os.getenv`) and `test/registered/` unit tests, and passed live SM120 GPU `pytest` (`229 passed, 0 failed`). SM120-only custom kernels live in [`../kernels/`](../kernels/) and are intentionally excluded from upstream PR submission.
+> **Scope & Portability Policy:** Only **universal cross-GPU algorithmic optimizations** (SM80–SM120 safe, dynamic hardware queries, zero single-GPU quirk hacks) plus pure SGLang device-named Triton config JSONs (`pr02`, zero runtime code) are packaged here. Every patch is verified bit-exact (`KL = 0.000000`), deduplicated against open upstream PRs, `ruff` + `git apply --check` clean, uses registered `Envs` flags (zero raw `os.getenv`) and `test/registered/` unit tests, and passed live SM120 GPU `pytest` (**`478 passed, 114 subtests passed, 0 failed`** across all 12 patches). SM120-only custom kernels live in [`../kernels/`](../kernels/) and are intentionally excluded from upstream PR submission.
 
-See [`SUBMITTED_PRS.md`](SUBMITTED_PRS.md) for full submission details, branch names, and verification commands.
+See [`SUBMITTED_PRS.md`](SUBMITTED_PRS.md) for full Wave 1 + Wave 2 submission details, branch names, and verification commands.
 
 ---
 
@@ -11,13 +11,16 @@ See [`SUBMITTED_PRS.md`](SUBMITTED_PRS.md) for full submission details, branch n
 | Topic | Existing Upstream PR | Action |
 |---|---|---|
 | `FlashAttentionBackend.glue_draft_metadata()` | `sgl-project/sglang#58408` | Not duplicated |
-| RTX PRO 6000 Workstation `E=256, N=512` Triton 3.8.0 MoE JSONs | `sgl-project/sglang#55407` | Complementary **PR 02** ([`#58717`](https://github.com/sgl-project/sglang/pull/58717)) adds **`Server_Edition` + `Triton 3.9.0` (`M=16..4096`)** JSONs only |
+| RTX PRO 6000 Workstation `E=256, N=512` Triton 3.8.0 MoE JSONs | `sgl-project/sglang#55407` | Complementary **PR 02** ([`#58717`](https://github.com/sgl-project/sglang/pull/58717)) adds **`Server_Edition` + `Triton 3.9.0` (`M=16..16384`)** JSONs only |
 | SM120 small-M `128x128` block-FP8 linear/MoE custom kernels | `sgl-project/sglang#56349`, `#56404` | Excluded from upstream PRs (kept as SM120-gated runtime appendix in `kernels/`) |
 | GDN active-row commit + wide conv scatter + CUDA verify conv | `sgl-project/sglang#55489` | Not duplicated; **PR 08** stacks cleanly on `#55489` with `kS=3` + opt-in lazy conv-state commit |
+| QSA grouped verify MQA decode (`d == 4`, `score_heads == 4`) | `sgl-project/sglang#58030` | **PR 10** ([`#58750`](https://github.com/sgl-project/sglang/pull/58750)) cites `#58030` and generalizes to `d in {2,3,4,8}`, arbitrary `score_heads`, padded rows, dynamic split-K, and SM80–SM120 |
+| QSA top-k v2 CUDA kernel | `sgl-project/sglang#58151` | Not duplicated (consumed directly from upstream PR `#58151`) |
+| FlashInfer skewed multi-seq GDN CP (D2H inside FlashInfer) | `flashinfer-ai/flashinfer#10741` (closed won't-fix) | **PR 14** ([`#58751`](https://github.com/sgl-project/sglang/pull/58751)) implements the maintainer-recommended caller-side SM-aware dispatch in SGLang with zero D2H sync |
 
 ---
 
-## Universal Cross-GPU PRs (Live & Verified on SM120 GPU)
+## Wave 1 — Universal Cross-GPU PRs (Live & Verified on SM120 GPU, `229 passed`)
 
 | # | Directory | Target Base | Portability | Upstream Status | Summary |
 |---|---|---|---|---|---|
@@ -30,8 +33,22 @@ See [`SUBMITTED_PRS.md`](SUBMITTED_PRS.md) for full submission details, branch n
 
 ---
 
+## Wave 2 — Round 4 Universal Cross-GPU PRs (Live & Verified on SM120 GPU, `249 passed, 22 subtests`)
+
+All 4 `origin/main` patches (`pr10`, `pr12`, `pr13`, `pr14`) compose with **zero conflicts** alongside `#58716` (`pr09`) on `origin/main` (`95b98424`), and `pr11` composes with **zero conflicts** alongside `pr01` + `pr01b` on `#58344` (`9cc61807`).
+
+| # | Directory | Target Base | Portability | Upstream Status | Summary |
+|---|---|---|---|---|---|
+| **PR 10** | [`pr10_sglang_qsa_grouped_indexer_general/`](pr10_sglang_qsa_grouped_indexer_general/PR_DRAFT.md) | `origin/main` (`95b98424`) | Universal CUDA (`cap >= (8,9)` FP8 / `(8,0)` BF16) | **OPEN:** [`sgl-project/sglang#58750`](https://github.com/sgl-project/sglang/pull/58750) (`45 passed`) | Generalizes grouped verify MQA decode to `d in {2,3,4,8}`, arbitrary `score_heads`, `0 < page_size <= 64` dividing 64, padded rows, dynamic split-K (`1.83x–4.79x`, `0` bit diffs; cites `#58030`) |
+| **PR 11** | [`pr11_sglang_qsa_cuda_chunked_prefill/`](pr11_sglang_qsa_cuda_chunked_prefill/PR_DRAFT.md) | [`sgl-project/sglang#58344`](https://github.com/sgl-project/sglang/pull/58344) (`9cc61807`) | Universal CUDA (`major >= 8`, pure SM80 PTX) | **Offered on `#58344`:** [comment](https://github.com/sgl-project/sglang/pull/58344#issuecomment-7769548465) (`48 passed`) | Extends CUDA sparse GQA prefill to chunked/extend batches (`cu_seqlens_k`, `kv_lens`, `run_chunked`, `max_q` pass-through; `1.42x–1.46x` Chunks 1–4, `0 / 367.0M` bit diffs, `+10.5%–11.1%` 64K/116K) |
+| **PR 12** | [`pr12_sglang_hc_l2_tiled_mix/`](pr12_sglang_hc_l2_tiled_mix/PR_DRAFT.md) | `origin/main` (`95b98424`) | Universal CUDA (`L2_cache_size`, SM80–SM120) | **OPEN:** [`sgl-project/sglang#58752`](https://github.com/sgl-project/sglang/pull/58752) (`13 passed`) | Dynamically tiles large-`M` (`rows > 2 * tile_rows`) HC `mix()` up-projection into L2-resident power-of-two slices (`1.15x–1.21x`, `-103..-268 ms` 64K/116K, `0` bit diffs, decode untouched; 0-conflict w/ `#58716`) |
+| **PR 13** | [`pr13_sglang_gdn_inline_prefold/`](pr13_sglang_gdn_inline_prefold/PR_DRAFT.md) | `origin/main` (`95b98424`) | Universal CUDA (`SM80–SM120`, zero-spill `BV=32`) | **OPEN:** [`sgl-project/sglang#58753`](https://github.com/sgl-project/sglang/pull/58753) (`131 passed, 13 subtests`) | Opt-in `SGLANG_GDN_INLINE_PREFOLD=1` (`Envs`) zero-spill persistent inline pre-fold for BF16 circular ReplaySSM rings with full drain/invalidation lifecycle (`-3.438 ms/step`, `+700 tok/s` @ `B=896`, `0` bit diffs) |
+| **PR 14** | [`pr14_sglang_gdn_flashinfer_skew_cp_dispatch/`](pr14_sglang_gdn_flashinfer_skew_cp_dispatch/PR_DRAFT.md) | `origin/main` (`95b98424`) | Universal CUDA (`_device_sm_count`, SM-aware) | **OPEN:** [`sgl-project/sglang#58751`](https://github.com/sgl-project/sglang/pull/58751) (`12 passed, 9 subtests`) | Caller-side SM-aware `use_cp=True` dispatch for skewed FlashInfer GDN prefill using existing host `extend_seq_lens_cpu` (`0` D2H sync, `+8.7%` skewed prefill, protects 70-SM GPUs; cites FlashInfer `#10741`) |
+
+---
+
 ## Pure Device-Named Triton Config PR (Zero Runtime Code)
 
 | # | Directory | Target Base | Portability | Upstream Status | Summary |
 |---|---|---|---|---|---|
-| **PR 02** | [`pr02_sglang_sm120_rtx_pro_6000_triton_moe_configs/`](pr02_sglang_sm120_rtx_pro_6000_triton_moe_configs/PR_DRAFT.md) | `origin/main` (`8457f1b3`) | Pure device-named JSON (zero impact on other GPUs) | **OPEN:** [`sgl-project/sglang#58717`](https://github.com/sgl-project/sglang/pull/58717) (schema PASS) | Pure JSON `triton_3_9_0` separate `up`/`_down` FP8 MoE configs for `NVIDIA_RTX_PRO_6000_Blackwell_Server_Edition` (`M=16..4096`, `68.6%–84.6%` STREAM BW) |
+| **PR 02** | [`pr02_sglang_sm120_rtx_pro_6000_triton_moe_configs/`](pr02_sglang_sm120_rtx_pro_6000_triton_moe_configs/PR_DRAFT.md) | `origin/main` (`95b98424`) | Pure device-named JSON (zero impact on other GPUs) | **OPEN (Refreshed):** [`sgl-project/sglang#58717`](https://github.com/sgl-project/sglang/pull/58717) (schema PASS, `M=16..16384`) | Pure JSON `triton_3_9_0` separate `up`/`_down` FP8 MoE configs for `NVIDIA_RTX_PRO_6000_Blackwell_Server_Edition` (`M=16..16384`, 19 entries, `68.6%–84.6%` STREAM BW, `-7..9 ms` large-M prefill) |

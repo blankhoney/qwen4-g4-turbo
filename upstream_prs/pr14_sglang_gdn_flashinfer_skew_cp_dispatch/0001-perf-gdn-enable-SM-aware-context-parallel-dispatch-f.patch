@@ -1,0 +1,257 @@
+From 2e8a0ef7a49ff439993015be3426c9054d0f2034 Mon Sep 17 00:00:00 2001
+From: Blankhoney <52504143+blankhoney@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 11:03:51 +0000
+Subject: [PATCH] perf(gdn): enable SM-aware context-parallel dispatch for
+ skewed FlashInfer prefill batches
+
+---
+ .../layers/attention/linear/gdn_backend.py    |   1 +
+ .../linear/kernels/gdn_flashinfer.py          | 108 ++++++++++++++++--
+ .../test_gdn_flashinfer_alignment.py          |  85 ++++++++++++++
+ 3 files changed, 182 insertions(+), 12 deletions(-)
+
+diff --git a/python/sglang/srt/layers/attention/linear/gdn_backend.py b/python/sglang/srt/layers/attention/linear/gdn_backend.py
+index f7d559dd..26cad191 100644
+--- a/python/sglang/srt/layers/attention/linear/gdn_backend.py
++++ b/python/sglang/srt/layers/attention/linear/gdn_backend.py
+@@ -1837,6 +1837,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
+                 prefill_metadata=self.kernel_prefill_metadata,
+                 layer_id=layer.layer_id,
+                 extend_prefix_lens=forward_batch.extend_prefix_lens,
++                extend_seq_lens_cpu=getattr(forward_batch, "extend_seq_lens_cpu", None),
+                 track_state=h_track_buf,
+                 needs_track_state=(
+                     forward_metadata.has_mamba_track_mask
+diff --git a/python/sglang/srt/layers/attention/linear/kernels/gdn_flashinfer.py b/python/sglang/srt/layers/attention/linear/kernels/gdn_flashinfer.py
+index 7ba2ca7f..7627a179 100644
+--- a/python/sglang/srt/layers/attention/linear/kernels/gdn_flashinfer.py
++++ b/python/sglang/srt/layers/attention/linear/kernels/gdn_flashinfer.py
+@@ -5,6 +5,7 @@ Both SM90 and SM100 use the same pool layout: [pool, HV, V, K] (K-last).
+ 
+ from __future__ import annotations
+ 
++from functools import lru_cache
+ import logging
+ import os
+ from typing import TYPE_CHECKING, Optional, Tuple
+@@ -192,6 +193,64 @@ def _get_flashinfer_gdn_kernels():
+ # Upper bound on the sequence counts the prewarm runs on the context-parallel
+ # kernel; FlashInfer sends only batches of few sequences there.
+ _MAX_PREWARM_CP_SEQUENCES = 64
++_SKEW_CP_MIN_MAX_SEQLEN = 4096
++# Empirical CP-vs-non-CP per-token overhead factor across SM90-SM120 GPUs:
++# forces CP only when the straggler dominates non-CP time past CP's 2-pass fixup
++# cost, avoiding regressions on balanced batches and lower-SM GPUs.
++_SKEW_CP_OVERHEAD_FACTOR = 4.0
++
++
++@lru_cache(maxsize=8)
++def _device_sm_count(device_index: int) -> int:
++    return int(torch.cuda.get_device_properties(device_index).multi_processor_count)
++
++
++def _should_force_skew_cp(
++    extend_seq_lens_cpu,
++    *,
++    num_heads: int,
++    num_sms: int,
++    num_state_checkpoints: int,
++) -> bool:
++    if (
++        extend_seq_lens_cpu is None
++        or num_state_checkpoints != 0
++        or num_sms <= 0
++        or num_heads <= 0
++    ):
++        return False
++    num_seqs = len(extend_seq_lens_cpu)
++    if num_seqs < 2 or num_seqs > _MAX_PREWARM_CP_SEQUENCES:
++        return False
++    max_seq_len = max(extend_seq_lens_cpu)
++    total_seq = sum(extend_seq_lens_cpu)
++    return (
++        max_seq_len >= _SKEW_CP_MIN_MAX_SEQLEN
++        and total_seq > 0
++        and max_seq_len * num_sms > _SKEW_CP_OVERHEAD_FACTOR * total_seq * num_heads
++    )
++
++
++def _select_prefill_use_cp(
++    q_fi: torch.Tensor,
++    *,
++    num_v_heads: int,
++    extend_seq_lens_cpu,
++    num_state_checkpoints: int,
++) -> str | bool:
++    if extend_seq_lens_cpu is None or not q_fi.is_cuda:
++        return "auto"
++    dev_idx = (
++        torch.cuda.current_device() if q_fi.device.index is None else q_fi.device.index
++    )
++    if _should_force_skew_cp(
++        extend_seq_lens_cpu,
++        num_heads=max(q_fi.shape[1], num_v_heads),
++        num_sms=_device_sm_count(dev_idx),
++        num_state_checkpoints=num_state_checkpoints,
++    ):
++        return True
++    return "auto"
+ 
+ 
+ def _context_parallel_sequence_counts(num_heads: int, device: torch.device) -> list:
+@@ -600,19 +659,44 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
+             if num_state_checkpoints > 0
+             else None
+         )
+-        output_fi, output_state_fi = self._run_prefill(
+-            q=q_fi,
+-            k=k_fi,
+-            v=v_fi,
+-            alpha=alpha_fi,
+-            beta=beta_fi,
+-            initial_state=initial_state_fi,
+-            cu_seqlens=cu_seqlens,
+-            output=output_fi,
+-            state_checkpoints=state_checkpoints,
+-            checkpoint_cu_starts=state_checkpoint_cu_starts,
+-            checkpoint_every_n_tokens=state_checkpoint_every_n_tokens,
++        use_cp = _select_prefill_use_cp(
++            q_fi,
++            num_v_heads=num_v_heads,
++            extend_seq_lens_cpu=kwargs.get("extend_seq_lens_cpu"),
++            num_state_checkpoints=num_state_checkpoints,
+         )
++        try:
++            output_fi, output_state_fi = self._run_prefill(
++                q=q_fi,
++                k=k_fi,
++                v=v_fi,
++                alpha=alpha_fi,
++                beta=beta_fi,
++                initial_state=initial_state_fi,
++                cu_seqlens=cu_seqlens,
++                output=output_fi,
++                state_checkpoints=state_checkpoints,
++                checkpoint_cu_starts=state_checkpoint_cu_starts,
++                checkpoint_every_n_tokens=state_checkpoint_every_n_tokens,
++                use_cp=use_cp,
++            )
++        except ValueError:
++            if use_cp is not True:
++                raise
++            output_fi, output_state_fi = self._run_prefill(
++                q=q_fi,
++                k=k_fi,
++                v=v_fi,
++                alpha=alpha_fi,
++                beta=beta_fi,
++                initial_state=initial_state_fi,
++                cu_seqlens=cu_seqlens,
++                output=output_fi,
++                state_checkpoints=state_checkpoints,
++                checkpoint_cu_starts=state_checkpoint_cu_starts,
++                checkpoint_every_n_tokens=state_checkpoint_every_n_tokens,
++                use_cp="auto",
++            )
+ 
+         # Write back state to pool
+         scatter_pool_states(ssm_states, ssm_cache_indices, live_rows, output_state_fi)
+diff --git a/test/registered/unit/layers/attention/test_gdn_flashinfer_alignment.py b/test/registered/unit/layers/attention/test_gdn_flashinfer_alignment.py
+index 35e0a606..e32223af 100644
+--- a/test/registered/unit/layers/attention/test_gdn_flashinfer_alignment.py
++++ b/test/registered/unit/layers/attention/test_gdn_flashinfer_alignment.py
+@@ -404,6 +404,91 @@ class TestFlashInferGDNAlignment(unittest.TestCase):
+         torch.testing.assert_close(first_pool, torch.ones_like(first_pool))
+         torch.testing.assert_close(second_pool, torch.full_like(second_pool, 2))
+ 
++    def test_skew_cp_policy_sm_aware(self):
++        from sglang.srt.layers.attention.linear.kernels.gdn_flashinfer import (
++            _should_force_skew_cp,
++        )
++
++        skewed = [24576, 2730, 2730, 2729]
++        balanced = [8192, 8192, 8191, 8190]
++
++        self.assertTrue(
++            _should_force_skew_cp(
++                skewed, num_heads=16, num_sms=170, num_state_checkpoints=0
++            )
++        )
++        self.assertTrue(
++            _should_force_skew_cp(
++                skewed, num_heads=32, num_sms=188, num_state_checkpoints=0
++            )
++        )
++        self.assertFalse(
++            _should_force_skew_cp(
++                balanced, num_heads=32, num_sms=188, num_state_checkpoints=0
++            )
++        )
++        self.assertFalse(
++            _should_force_skew_cp(
++                skewed, num_heads=16, num_sms=70, num_state_checkpoints=0
++            )
++        )
++        self.assertFalse(
++            _should_force_skew_cp(
++                skewed, num_heads=32, num_sms=188, num_state_checkpoints=4
++            )
++        )
++        self.assertFalse(
++            _should_force_skew_cp(
++                [24576], num_heads=32, num_sms=188, num_state_checkpoints=0
++            )
++        )
++
++    def test_extend_falls_back_to_auto_when_forced_cp_raises(self):
++        kernel = _make_kernel_without_flashinfer()
++        seen_use_cp = []
++
++        def fake_prefill(**kwargs):
++            seen_use_cp.append(kwargs["use_cp"])
++            if kwargs["use_cp"] is True:
++                raise ValueError("unsupported CP shape")
++            out = kwargs["output"]
++            if out is None:
++                out = torch.zeros_like(kwargs["v"])
++            return out, kwargs["initial_state"].clone()
++
++        kernel._prefill_fn = fake_prefill
++        q = torch.ones((1, 4, 1, 4), dtype=torch.bfloat16)
++        k = torch.ones_like(q)
++        v = torch.ones((1, 4, 2, 4), dtype=torch.bfloat16)
++        g = torch.zeros((1, 4, 2), dtype=torch.bfloat16)
++        beta = torch.ones_like(g)
++        ssm_states = torch.zeros((4, 2, 4, 4), dtype=torch.bfloat16)
++        cache_indices = torch.tensor([0, 1], dtype=torch.int32)
++        qsl = torch.tensor([0, 2, 4], dtype=torch.int32)
++
++        with (
++            mock.patch(
++                "sglang.kernels.ops.attention.fla.l2norm.gdn_prefill_qkv_prepare_fwd",
++                side_effect=lambda q0, k0, v0: (q0, k0, v0),
++            ),
++            mock.patch(
++                "sglang.srt.layers.attention.linear.kernels.gdn_flashinfer._select_prefill_use_cp",
++                return_value=True,
++            ),
++        ):
++            kernel.extend(
++                q,
++                k,
++                v,
++                g,
++                beta,
++                ssm_states=ssm_states,
++                cache_indices=cache_indices,
++                query_start_loc=qsl,
++                extend_seq_lens_cpu=[24576, 2730, 2730, 2729],
++            )
++        self.assertEqual(seen_use_cp, [True, "auto"])
++
+ 
+ if __name__ == "__main__":
+     unittest.main()
+-- 
+2.56.1
+

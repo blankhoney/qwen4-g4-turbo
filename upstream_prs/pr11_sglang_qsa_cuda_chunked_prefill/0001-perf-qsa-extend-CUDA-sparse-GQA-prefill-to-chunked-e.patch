@@ -1,0 +1,467 @@
+From bcf5f0090c31c45cf4a268d8d4e7fa4fc0a4ca1d Mon Sep 17 00:00:00 2001
+From: Blankhoney <52504143+blankhoney@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 11:02:54 +0000
+Subject: [PATCH] perf(qsa): extend CUDA sparse GQA prefill to chunked/extend
+ batches across SM80+
+
+---
+ .../attention/sparse_gqa_prefill_sm120.cuh    | 101 +++++++++++++++-
+ .../ops/attention/sparse_gqa_prefill_sm120.py | 109 +++++++++++++++++-
+ .../attention/qwen_sparse_attn_backend.py     |  44 +++++--
+ .../qsa/test_sparse_gqa_prefill_sm120.py      |  66 ++++++++++-
+ 4 files changed, 298 insertions(+), 22 deletions(-)
+
+diff --git a/python/sglang/kernels/jit/csrc/attention/sparse_gqa_prefill_sm120.cuh b/python/sglang/kernels/jit/csrc/attention/sparse_gqa_prefill_sm120.cuh
+index e72d393f..cbe30a84 100644
+--- a/python/sglang/kernels/jit/csrc/attention/sparse_gqa_prefill_sm120.cuh
++++ b/python/sglang/kernels/jit/csrc/attention/sparse_gqa_prefill_sm120.cuh
+@@ -50,10 +50,13 @@ struct Params {
+   const uint8_t* v;           // [rows, 2, 256]
+   __nv_bfloat16* out;         // [rows, 16, 256]
+   const int32_t* indices;     // [rows, topk], positions inside the row's sequence
+-  const int64_t* cu_seqlens;  // [sequences + 1]
++  const int64_t* cu_seqlens;    // [sequences + 1] query offsets
++  const int64_t* cu_seqlens_k;  // [sequences + 1] key/value offsets
++  const int32_t* kv_lens;       // [sequences] logical kv length (nullptr on fresh)
+   float scale;
+   int32_t topk;
+   int64_t rows;
++  int64_t k_rows;
+ };
+ 
+ __device__ __forceinline__ float bf16_bits_to_float(uint32_t bits) {
+@@ -124,11 +127,15 @@ __global__ void __launch_bounds__(32 * kWarps, kMinBlocks) sparse_gqa_prefill_ke
+   const int64_t sequence_start = p.cu_seqlens[sequence];
+   const int64_t sequence_end = p.cu_seqlens[sequence + 1];
+   if (sequence_start < 0 || sequence_start > sequence_end || sequence_end > p.rows) return;
+-  const int64_t sequence_length = sequence_end - sequence_start;
+-  if (query_row >= sequence_length) return;
++  const int64_t q_length = sequence_end - sequence_start;
++  if (query_row >= q_length) return;
+   const int64_t query = sequence_start + query_row;
++  const int64_t k_start = p.cu_seqlens_k[sequence];
++  const int64_t sequence_length = p.kv_lens != nullptr ? static_cast<int64_t>(p.kv_lens[sequence]) : q_length;
++  if (k_start < 0 || sequence_length < 0 || k_start + sequence_length > p.k_rows) return;
+ 
+-  const int row_topk = min(p.topk, query_row + 1);
++  const int64_t visible = static_cast<int64_t>(query_row) + sequence_length - q_length + 1;
++  const int row_topk = visible <= 0 ? 0 : (visible < p.topk ? static_cast<int>(visible) : p.topk);
+   const int row_limit = min(p.topk, (row_topk + kBlock - 1) / kBlock * kBlock);
+   const int blocks = (row_limit + kBlock - 1) / kBlock;
+   const int slices = blocks * 2 * kSlices;
+@@ -153,8 +160,8 @@ __global__ void __launch_bounds__(32 * kWarps, kMinBlocks) sparse_gqa_prefill_ke
+ 
+   const int token_group = lane >> 3;
+   const int copy_chunk = lane & 7;
+-  const uint8_t* const k_rows = p.k + (sequence_start * kKvHeads + group) * (kDim * 2);
+-  const uint8_t* const v_rows = p.v + (sequence_start * kKvHeads + group) * (kDim * 2);
++  const uint8_t* const k_rows = p.k + (k_start * kKvHeads + group) * (kDim * 2);
++  const uint8_t* const v_rows = p.v + (k_start * kKvHeads + group) * (kDim * 2);
+   const int32_t* const index_row = p.indices + query * p.topk;
+   const uint32_t ring = static_cast<uint32_t>(__cvta_generic_to_shared(ring_storage)) + warp * (kRing * kSlotBytes);
+   int token[4] = {-1, -1, -1, -1};
+@@ -365,9 +372,12 @@ run(tvm::ffi::TensorView q,
+       .out = static_cast<__nv_bfloat16*>(out.data_ptr()),
+       .indices = static_cast<const int32_t*>(indices.data_ptr()),
+       .cu_seqlens = static_cast<const int64_t*>(cu_seqlens.data_ptr()),
++      .cu_seqlens_k = static_cast<const int64_t*>(cu_seqlens.data_ptr()),
++      .kv_lens = nullptr,
+       .scale = static_cast<float>(scale),
+       .topk = static_cast<int32_t>(indices.size(1)),
+       .rows = rows.unwrap(),
++      .k_rows = rows.unwrap(),
+   };
+   host::LaunchKernel(
+       dim3(static_cast<unsigned>((max_seqlen + kWarps - 1) / kWarps), static_cast<unsigned>(sequences * kKvHeads)),
+@@ -376,4 +386,83 @@ run(tvm::ffi::TensorView q,
+       .enable_pdl(false)(sparse_gqa_prefill_kernel<kMinBlocks, kAhead, kCacheL1, kWarps>, params);
+ }
+ 
++template <int kMinBlocks, int kAhead, bool kCacheL1, int kWarps>
++inline void run_chunked(
++    tvm::ffi::TensorView q,
++    tvm::ffi::TensorView k,
++    tvm::ffi::TensorView v,
++    tvm::ffi::TensorView out,
++    tvm::ffi::TensorView indices,
++    tvm::ffi::TensorView cu_seqlens_q,
++    tvm::ffi::TensorView cu_seqlens_k,
++    tvm::ffi::TensorView kv_lens,
++    double scale,
++    int64_t max_q) {
++  using host::RuntimeCheck;
++  using host::TensorMatcher;
++  host::SymbolicSize rows{"rows"}, k_rows{"k_rows"};
++  host::SymbolicDevice device;
++  device.set_options<kDLCUDA>();
++  TensorMatcher({rows, kQueryHeads, kDim})
++      .with_dtype<__nv_bfloat16>()
++      .with_device(device)
++      .ensure_alignment(4)
++      .verify(q);
++  TensorMatcher({rows, kQueryHeads, kDim})
++      .with_dtype<__nv_bfloat16>()
++      .with_device(device)
++      .ensure_alignment(alignof(__nv_bfloat16))
++      .verify(out);
++  TensorMatcher({k_rows, kKvHeads, kDim})
++      .with_dtype<__nv_bfloat16>()
++      .with_device(device)
++      .ensure_alignment(16)
++      .verify(k)
++      .verify(v);
++  TensorMatcher({rows, -1})
++      .with_dtype<int32_t>()
++      .with_device(device)
++      .ensure_alignment(alignof(int32_t))
++      .verify(indices);
++  TensorMatcher({-1})
++      .with_dtype<int64_t>()
++      .with_device(device)
++      .ensure_alignment(alignof(int64_t))
++      .verify(cu_seqlens_q);
++  const int64_t sequences = cu_seqlens_q.size(0) - 1;
++  RuntimeCheck(sequences > 0 && sequences <= 65535 / kKvHeads, "Unsupported sparse GQA batch size");
++  TensorMatcher({sequences + 1})
++      .with_dtype<int64_t>()
++      .with_device(device)
++      .ensure_alignment(alignof(int64_t))
++      .verify(cu_seqlens_k);
++  TensorMatcher({sequences})
++      .with_dtype<int32_t>()
++      .with_device(device)
++      .ensure_alignment(alignof(int32_t))
++      .verify(kv_lens);
++  if (rows.unwrap() == 0) return;
++  RuntimeCheck(max_q > 0 && max_q <= (1 << 20), "Unsupported sparse GQA max_q");
++  RuntimeCheck(indices.size(1) > 0 && indices.size(1) <= std::numeric_limits<int32_t>::max(), "Invalid topk");
++  const Params params{
++      .q = static_cast<const __nv_bfloat16*>(q.data_ptr()),
++      .k = static_cast<const uint8_t*>(k.data_ptr()),
++      .v = static_cast<const uint8_t*>(v.data_ptr()),
++      .out = static_cast<__nv_bfloat16*>(out.data_ptr()),
++      .indices = static_cast<const int32_t*>(indices.data_ptr()),
++      .cu_seqlens = static_cast<const int64_t*>(cu_seqlens_q.data_ptr()),
++      .cu_seqlens_k = static_cast<const int64_t*>(cu_seqlens_k.data_ptr()),
++      .kv_lens = static_cast<const int32_t*>(kv_lens.data_ptr()),
++      .scale = static_cast<float>(scale),
++      .topk = static_cast<int32_t>(indices.size(1)),
++      .rows = rows.unwrap(),
++      .k_rows = k_rows.unwrap(),
++  };
++  host::LaunchKernel(
++      dim3(static_cast<unsigned>((max_q + kWarps - 1) / kWarps), static_cast<unsigned>(sequences * kKvHeads)),
++      dim3(32 * kWarps),
++      q.device())
++      .enable_pdl(false)(sparse_gqa_prefill_kernel<kMinBlocks, kAhead, kCacheL1, kWarps>, params);
++}
++
+ }  // namespace sglang::sparse_gqa_prefill_sm120
+diff --git a/python/sglang/kernels/ops/attention/sparse_gqa_prefill_sm120.py b/python/sglang/kernels/ops/attention/sparse_gqa_prefill_sm120.py
+index ffb9dcc0..e2beb24d 100644
+--- a/python/sglang/kernels/ops/attention/sparse_gqa_prefill_sm120.py
++++ b/python/sglang/kernels/ops/attention/sparse_gqa_prefill_sm120.py
+@@ -33,13 +33,17 @@ def _jit_sparse_gqa_prefill_sm120_module() -> Module:
+     l1 = "true" if _CACHE_L1 else "false"
+     return load_jit(
+         "sparse_gqa_prefill_sm120",
+-        f"{_MIN_BLOCKS}_{_AHEAD}_{l1}_{_WARPS}",
++        f"{_MIN_BLOCKS}_{_AHEAD}_{l1}_{_WARPS}_chunked",
+         cuda_files=["attention/sparse_gqa_prefill_sm120.cuh"],
+         cuda_wrappers=[
+             (
+                 "run",
+                 f"sglang::sparse_gqa_prefill_sm120::run<{_MIN_BLOCKS}, {_AHEAD}, {l1}, {_WARPS}>",
+-            )
++            ),
++            (
++                "run_chunked",
++                f"sglang::sparse_gqa_prefill_sm120::run_chunked<{_MIN_BLOCKS}, {_AHEAD}, {l1}, {_WARPS}>",
++            ),
+         ],
+     )
+ 
+@@ -64,7 +68,8 @@ def can_use_sparse_gqa_prefill_sm120(
+     """Return whether the SM120 sparse GQA prefill kernel supports these operands."""
+     if not (
+         q.is_cuda
+-        and current_arch().is_sm(12, 0)
++        and torch.version.hip is None
++        and current_arch().major >= 8
+         and not torch.compiler.is_compiling()
+         and _is_bf16_heads(q, _HEADS)
+         and _is_bf16_heads(k, _KV_HEADS)
+@@ -111,3 +116,101 @@ def sparse_gqa_prefill_sm120(
+         q, k, v, out, indices, cu_seqlens, float(scale), int(max_seqlen_k)
+     )
+     return out
++
++
++def can_use_sparse_gqa_prefill_chunked(
++    q: torch.Tensor,
++    k: torch.Tensor,
++    v: torch.Tensor,
++    max_q: int,
++    indices: torch.Tensor,
++    cu_seqlens_q: torch.Tensor,
++    cu_seqlens_k: torch.Tensor,
++    kv_lens: torch.Tensor,
++) -> bool:
++    """Return whether the SM80+ CUDA sparse GQA prefill supports chunked/extend."""
++    if not (
++        q.is_cuda
++        and torch.version.hip is None
++        and current_arch().major >= 8
++        and not torch.compiler.is_compiling()
++        and _is_bf16_heads(q, _HEADS)
++        and _is_bf16_heads(k, _KV_HEADS)
++        and _is_bf16_heads(v, _KV_HEADS)
++    ):
++        return False
++    rows = q.shape[0]
++    sequences = cu_seqlens_q.numel() - 1
++    return (
++        rows >= _MIN_PREFILL_ROWS
++        and 0 < max_q <= _MAX_SEQLEN
++        and 0 < sequences <= _MAX_BATCH
++        and k.shape[0] == v.shape[0]
++        and k.shape[0] > 0
++        and indices.ndim == 2
++        and indices.shape[0] == rows
++        and 1 <= indices.shape[1] <= (1 << 31) - 1
++        and indices.dtype == torch.int32
++        and indices.is_contiguous()
++        and cu_seqlens_q.ndim == 1
++        and cu_seqlens_k.shape == cu_seqlens_q.shape
++        and cu_seqlens_q.dtype in (torch.int32, torch.int64)
++        and cu_seqlens_k.dtype in (torch.int32, torch.int64)
++        and cu_seqlens_q.is_contiguous()
++        and cu_seqlens_k.is_contiguous()
++        and (cu_seqlens_q.dtype != torch.int64 or cu_seqlens_q.data_ptr() % 8 == 0)
++        and (cu_seqlens_k.dtype != torch.int64 or cu_seqlens_k.data_ptr() % 8 == 0)
++        and kv_lens.shape == (sequences,)
++        and kv_lens.dtype == torch.int32
++        and kv_lens.is_contiguous()
++        and k.data_ptr() % 16 == 0
++        and v.data_ptr() % 16 == 0
++        and q.data_ptr() % 4 == 0
++        and indices.data_ptr() % 4 == 0
++        and kv_lens.data_ptr() % 4 == 0
++        and k.device
++        == v.device
++        == indices.device
++        == cu_seqlens_q.device
++        == cu_seqlens_k.device
++        == kv_lens.device
++        == q.device
++    )
++
++
++def sparse_gqa_prefill_chunked(
++    q: torch.Tensor,
++    k: torch.Tensor,
++    v: torch.Tensor,
++    indices: torch.Tensor,
++    cu_seqlens_q: torch.Tensor,
++    cu_seqlens_k: torch.Tensor,
++    kv_lens: torch.Tensor,
++    scale: float,
++    max_q: int,
++) -> torch.Tensor:
++    """Bit-identical SM80+ drop-in for ``sparse_gqa_fwd_interface_triton_ck``."""
++    out = torch.empty_like(q)
++    cq = (
++        cu_seqlens_q
++        if cu_seqlens_q.dtype == torch.int64
++        else cu_seqlens_q.to(torch.int64)
++    )
++    ck = (
++        cu_seqlens_k
++        if cu_seqlens_k.dtype == torch.int64
++        else cu_seqlens_k.to(torch.int64)
++    )
++    _jit_sparse_gqa_prefill_sm120_module().run_chunked(
++        q,
++        k,
++        v,
++        out,
++        indices,
++        cq.contiguous(),
++        ck.contiguous(),
++        kv_lens,
++        float(scale),
++        int(max_q),
++    )
++    return out
+diff --git a/python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py b/python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py
+index 8b7b3c9f..9ef9d02e 100644
+--- a/python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py
++++ b/python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py
+@@ -2029,33 +2029,54 @@ class QwenSparseAttnBackend(AttentionBackend):
+             v_scales=kv_scales[1],
+         )
+         q_contig = q.contiguous()
++        max_q = max(extend_lens, default=1)
+         output = None
+-        if is_fresh_unpadded:
+-            from sglang.kernels.ops.attention.sparse_gqa_prefill_sm120 import (
+-                can_use_sparse_gqa_prefill_sm120,
+-                sparse_gqa_prefill_sm120,
+-            )
+-            from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
++        from sglang.kernels.ops.attention.sparse_gqa_prefill_sm120 import (
++            can_use_sparse_gqa_prefill_chunked,
++            can_use_sparse_gqa_prefill_sm120,
++            sparse_gqa_prefill_chunked,
++            sparse_gqa_prefill_sm120,
++        )
++        from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+ 
+-            if (
+-                not is_batch_invariant_mode_enabled()
+-                and can_use_sparse_gqa_prefill_sm120(
++        if not is_batch_invariant_mode_enabled():
++            if is_fresh_unpadded and can_use_sparse_gqa_prefill_sm120(
++                q_contig,
++                packed_k,
++                packed_v,
++                max_seqlen,
++                topk_indices,
++                cu_seqlens_q,
++            ):
++                output = sparse_gqa_prefill_sm120(
+                     q_contig,
+                     packed_k,
+                     packed_v,
+                     max_seqlen,
+                     topk_indices,
+                     cu_seqlens_q,
++                    layer.scaling,
+                 )
++            elif can_use_sparse_gqa_prefill_chunked(
++                q_contig,
++                packed_k,
++                packed_v,
++                max_q,
++                topk_indices,
++                cu_seqlens_q,
++                cu_seqlens_k,
++                sequence_lens_tensor,
+             ):
+-                output = sparse_gqa_prefill_sm120(
++                output = sparse_gqa_prefill_chunked(
+                     q_contig,
+                     packed_k,
+                     packed_v,
+-                    max_seqlen,
+                     topk_indices,
+                     cu_seqlens_q,
++                    cu_seqlens_k,
++                    sequence_lens_tensor,
+                     layer.scaling,
++                    max_q=max_q,
+                 )
+         if output is None:
+             output = sparse_gqa_fwd_interface_triton_ck(
+@@ -2067,6 +2088,7 @@ class QwenSparseAttnBackend(AttentionBackend):
+                 cu_seqlens_k,
+                 sequence_lens_tensor,
+                 layer.scaling,
++                max_q=max_q,
+             )
+         return self._pad_extend_output(output, num_output_rows)
+ 
+diff --git a/test/registered/kernels/ops/attention/qsa/test_sparse_gqa_prefill_sm120.py b/test/registered/kernels/ops/attention/qsa/test_sparse_gqa_prefill_sm120.py
+index a9dc1a4e..0b675f4d 100644
+--- a/test/registered/kernels/ops/attention/qsa/test_sparse_gqa_prefill_sm120.py
++++ b/test/registered/kernels/ops/attention/qsa/test_sparse_gqa_prefill_sm120.py
+@@ -7,7 +7,9 @@ import pytest
+ import torch
+ 
+ from sglang.kernels.ops.attention.sparse_gqa_prefill_sm120 import (
++    can_use_sparse_gqa_prefill_chunked,
+     can_use_sparse_gqa_prefill_sm120,
++    sparse_gqa_prefill_chunked,
+     sparse_gqa_prefill_sm120,
+ )
+ from sglang.kernels.ops.quantization.fp4_compressed_kv import (
+@@ -23,8 +25,12 @@ register_cuda_ci(est_time=30, stage="base-b", runner_config="1-gpu-small")
+ 
+ # A marker, not pytest.skip(): the suite runs this file as a script.
+ pytestmark = pytest.mark.skipif(
+-    not (torch.cuda.is_available() and torch.cuda.get_device_capability() == (12, 0)),
+-    reason="SM120 required",
++    not (
++        torch.cuda.is_available()
++        and torch.version.hip is None
++        and torch.cuda.get_device_capability()[0] >= 8
++    ),
++    reason="CUDA SM80+ required",
+ )
+ 
+ 
+@@ -87,5 +93,61 @@ def test_sparse_gqa_prefill_sm120_bit_exact(seqlens: list[int], topk: int, fp4:
+     assert torch.equal(actual, expected_ck)
+ 
+ 
++@pytest.mark.parametrize("fp4", [False, True])
++@pytest.mark.parametrize(
++    "q_and_prefix",
++    [
++        [(1024, 4096)],
++        [(512, 0), (640, 2048), (768, 4096)],
++        [(513, 8192), (513, 12288)],
++    ],
++)
++@pytest.mark.parametrize("topk", [64, 512, 2048])
++@torch.inference_mode()
++def test_sparse_gqa_prefill_chunked_bit_exact(
++    q_and_prefix: list[tuple[int, int]], topk: int, fp4: bool
++):
++    gen = torch.Generator(device="cuda").manual_seed(99)
++    q_lens = [ql for ql, _ in q_and_prefix]
++    kv_lens = [ql + pl for ql, pl in q_and_prefix]
++    total_q = sum(q_lens)
++    total_k = sum(kv_lens)
++
++    q = (torch.randn((total_q, 16, 256), device="cuda", generator=gen) * 0.2).to(
++        torch.bfloat16
++    )
++    k, v = _kv(total_k, fp4, gen), _kv(total_k, fp4, gen)
++    cu_q = torch.tensor(
++        [0] + torch.tensor(q_lens).cumsum(0).tolist(), dtype=torch.int64, device="cuda"
++    )
++    cu_k = torch.tensor(
++        [0] + torch.tensor(kv_lens).cumsum(0).tolist(), dtype=torch.int64, device="cuda"
++    )
++    kv_lens_t = torch.tensor(kv_lens, dtype=torch.int32, device="cuda")
++
++    indices = torch.full((total_q, topk), -1, dtype=torch.int32, device="cuda")
++    q_off = 0
++    for ql, pl in q_and_prefix:
++        for row in range(ql):
++            visible = pl + row + 1
++            count = min(visible, topk)
++            picked = torch.randperm(visible, device="cuda", generator=gen)[:count]
++            indices[q_off + row, :count] = torch.sort(picked)[0].to(torch.int32)
++        q_off += ql
++
++    scale = 256**-0.5
++    max_q = max(q_lens)
++    assert can_use_sparse_gqa_prefill_chunked(
++        q, k, v, max_q, indices, cu_q, cu_k, kv_lens_t
++    )
++    actual = sparse_gqa_prefill_chunked(
++        q, k, v, indices, cu_q, cu_k, kv_lens_t, scale, max_q=max_q
++    )
++    expected = sparse_gqa_fwd_interface_triton_ck(
++        q, k, v, indices, cu_q, cu_k, kv_lens_t, scale, max_q=max_q
++    )
++    assert torch.equal(actual, expected)
++
++
+ if __name__ == "__main__":
+     sys.exit(pytest.main([__file__, "-v"]))
+-- 
+2.56.1
+

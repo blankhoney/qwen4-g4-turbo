@@ -1,0 +1,189 @@
+From 3e01c590d61e152bc5a4e84a0c12ba0a0d371a7c Mon Sep 17 00:00:00 2001
+From: Blankhoney <52504143+blankhoney@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 11:45:43 +0000
+Subject: [PATCH] [Perf] hc: tile large-M HyperConnection mix up-projection to
+ fit GPU L2 cache
+
+---
+ python/sglang/srt/layers/hyperconnection.py   | 73 +++++++++++++++++++
+ .../kernels/ops/gemm/test_hc_mix.py           | 57 +++++++++++++++
+ 2 files changed, 130 insertions(+)
+
+diff --git a/python/sglang/srt/layers/hyperconnection.py b/python/sglang/srt/layers/hyperconnection.py
+index 5d13db02..3c9028cd 100644
+--- a/python/sglang/srt/layers/hyperconnection.py
++++ b/python/sglang/srt/layers/hyperconnection.py
+@@ -13,6 +13,7 @@ from sglang.kernels.ops.elementwise.hc_triton import (
+     hc_mix_prefill_supported,
+ )
+ from sglang.kernels.ops.gemm.hc_mix import fused_hc_mix, fused_hc_mix_supported
++from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+ from sglang.srt.environ import envs
+ from sglang.srt.layers.hc_mix_flydsl import (
+     flydsl_hc_fused_available,
+@@ -39,6 +40,31 @@ def _hc_gate_stream(device: int) -> torch.cuda.Stream:
+     return torch.cuda.Stream(device=device)
+ 
+ 
++@lru_cache(maxsize=8)
++def _l2_cache_bytes(device_index: int) -> int:
++    return int(torch.cuda.get_device_properties(device_index).L2_cache_size)
++
++
++def _hc_mix_tile_rows(x: torch.Tensor) -> int:
++    """Power-of-two row tile in [512, 4096] keeping the [tile, HC*H] gate L2-resident."""
++    row_bytes = x.shape[-1] * x.element_size()
++    if row_bytes <= 0:
++        return 0
++    dev_idx = (
++        x.device.index
++        if x.device.index is not None
++        else (torch.cuda.current_device() if x.device.type == "cuda" else 0)
++    )
++    l2_bytes = _l2_cache_bytes(dev_idx)
++    if l2_bytes <= 0:
++        return 0
++    target = l2_bytes // (4 * row_bytes)
++    tile = 512
++    while tile * 2 <= target and tile < 4096:
++        tile *= 2
++    return tile
++
++
+ class HyperConnectionConfig(msgspec.Struct, frozen=True):
+     hc_count: int = 4
+     hidden_size: int = 64
+@@ -263,9 +289,46 @@ class GatedResidual(nn.Module):
+         # Disable torch.compile on NPU; NPU graph capture remains unchanged.
+         # TODO: Re-enable after both fresh-cache and cached-restart tests pass
+         # on NPU with compatible dependencies.
++        def _mix_up_compute(
++            lowrank_act: torch.Tensor,
++            x_slice: torch.Tensor,
++            input_mix_weight_up: torch.Tensor,
++            hc: int,
++            hs: int,
++        ) -> torch.Tensor:
++            w = torch.sigmoid(F.linear(lowrank_act, input_mix_weight_up)).unflatten(
++                -1, (hc, hs)
++            )
++            return (w * x_slice.unflatten(-1, (hc, hs))).mean(dim=-2)
++
+         self._mix_compute = torch.compile(_mix_compute, disable=_is_npu)
++        self._mix_up_compute = torch.compile(_mix_up_compute, disable=_is_npu)
+         self._combine_compute = torch.compile(_combine_compute, disable=_is_npu)
+ 
++    def _mix_tiled_up(
++        self, hyper_input_normed: torch.Tensor, tile_rows: int
++    ) -> torch.Tensor:
++        """Tile large-M mix up-projection so [tile, HC*H] gates stay L2-resident."""
++        rows = hyper_input_normed.shape[0]
++        lowrank_act = F.silu(
++            F.linear(hyper_input_normed, self.input_mix_weight_down.weight)
++            / self.hc_count
++        )
++        mixed_input = hyper_input_normed.new_empty(
++            (rows, self.hidden_size), dtype=self.params_dtype
++        )
++        w_up = self.input_mix_weight_up.weight
++        for start in range(0, rows, tile_rows):
++            end = min(start + tile_rows, rows)
++            mixed_input[start:end] = self._mix_up_compute(
++                lowrank_act[start:end],
++                hyper_input_normed[start:end],
++                w_up,
++                self.hc_count,
++                self.hidden_size,
++            ).to(self.params_dtype)
++        return mixed_input
++
+     def _flydsl_mix_ok(self) -> bool:
+         if self._mix_flydsl_ok is None:
+             self._mix_flydsl_ok = flydsl_hc_mix_weights_supported(
+@@ -428,6 +491,16 @@ class GatedResidual(nn.Module):
+                 self.hc_count,
+                 self.hidden_size,
+             ).to(self.params_dtype)
++        elif (
++            hyper_input_normed.is_cuda
++            and not _is_npu
++            and hyper_input_normed.ndim == 2
++            and not torch.compiler.is_compiling()
++            and not is_batch_invariant_mode_enabled()
++            and (tile_rows := _hc_mix_tile_rows(hyper_input_normed)) > 0
++            and hyper_input_normed.shape[0] > 2 * tile_rows
++        ):
++            mixed_input = self._mix_tiled_up(hyper_input_normed, tile_rows)
+         else:
+             mixed_input = self._mix_compute(
+                 hyper_input_normed,
+diff --git a/test/registered/kernels/ops/gemm/test_hc_mix.py b/test/registered/kernels/ops/gemm/test_hc_mix.py
+index 41cf0162..dabfb638 100644
+--- a/test/registered/kernels/ops/gemm/test_hc_mix.py
++++ b/test/registered/kernels/ops/gemm/test_hc_mix.py
+@@ -131,5 +131,62 @@ def test_splitk_dense_silu_serves_a_raised_max_m():
+     )
+ 
+ 
++def test_hc_mix_l2_tile_rows_scales_with_l2_cache():
++    from unittest import mock
++
++    from sglang.srt.layers.hyperconnection import _hc_mix_tile_rows
++
++    x = torch.empty((8192, 4 * 2048), dtype=torch.bfloat16)
++    with mock.patch(
++        "sglang.srt.layers.hyperconnection._l2_cache_bytes",
++        return_value=40 * 1024 * 1024,
++    ):
++        assert _hc_mix_tile_rows(x) == 512
++    with mock.patch(
++        "sglang.srt.layers.hyperconnection._l2_cache_bytes",
++        return_value=64 * 1024 * 1024,
++    ):
++        assert _hc_mix_tile_rows(x) == 1024
++    with mock.patch(
++        "sglang.srt.layers.hyperconnection._l2_cache_bytes",
++        return_value=128 * 1024 * 1024,
++    ):
++        assert _hc_mix_tile_rows(x) == 2048
++
++
++@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
++@pytest.mark.parametrize("num_tokens", [8192, 10000])
++def test_hc_mix_l2_tiled_bit_exact_with_unsliced(num_tokens: int):
++    from unittest import mock
++
++    from sglang.srt.layers.hyperconnection import GatedResidual, HyperConnectionConfig
++
++    torch.manual_seed(11)
++    hc_count, hs, lowrank = 4, 2048, 256
++    cfg = HyperConnectionConfig(
++        hc_count=hc_count,
++        hidden_size=hs,
++        hc_lowrank=lowrank,
++        params_dtype=torch.bfloat16,
++        hc_per_branch_norm=True,
++    )
++    mod = GatedResidual(cfg, use_combine=False).cuda().bfloat16().eval()
++    with torch.no_grad():
++        mod.input_mix_weight_down.weight.normal_(0, 0.02)
++        mod.input_mix_weight_up.weight.normal_(0, 0.02)
++        x = torch.randn(num_tokens, hc_count * hs, dtype=torch.bfloat16, device="cuda")
++
++        with mock.patch(
++            "sglang.srt.layers.hyperconnection._hc_mix_tile_rows", return_value=0
++        ):
++            ref, _ = mod.mix(x)
++        with mock.patch(
++            "sglang.srt.layers.hyperconnection._hc_mix_tile_rows", return_value=2048
++        ):
++            tiled, _ = mod.mix(x)
++
++    assert torch.equal(tiled, ref), "L2-tiled cuBLAS HC mix must be bit-identical"
++
++
+ if __name__ == "__main__":
+     sys.exit(pytest.main([__file__, "-v"]))
+-- 
+2.56.1
+

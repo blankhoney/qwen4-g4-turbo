@@ -8,6 +8,7 @@ experiments_b/*
 optimization/decision.tsv
 optimization/candidates/
 optimization/round3_candidates/
+optimization/round4_candidates/
 optimization/DECISION_ARCHIVE_DRAFT.md
 optimization/generate_decision_archive.py
 optimization/ablation_plan.json
