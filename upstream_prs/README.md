@@ -1,12 +1,12 @@
 # Upstream PR Package (`sgl-project/sglang`)
 
-> **Scope & Portability Policy:** Only **universal cross-GPU algorithmic optimizations** (SM80–SM120 safe, dynamic hardware queries, zero single-GPU quirk hacks) plus pure SGLang device-named Triton config JSONs (`pr02`, zero runtime code) are packaged here. Every patch is verified bit-exact (`KL = 0.000000`), deduplicated against open upstream PRs, `ruff` + `git apply --check` clean, uses registered `Envs` flags (zero raw `os.getenv`) and `test/registered/` unit tests, and passed live SM120 GPU `pytest` (**`478 passed, 114 subtests passed, 0 failed`** across all 12 patches). SM120-only custom kernels live in [`../kernels/`](../kernels/) and are intentionally excluded from upstream PR submission.
+> **Scope & Portability Policy:** Only **universal cross-GPU algorithmic optimizations** (SM80-SM120 safe, dynamic hardware queries, zero single-GPU quirk hacks) plus pure SGLang device-named Triton config JSONs (`pr02`, zero runtime code) are packaged here. Every patch is verified bit-exact (`KL = 0.000000`), deduplicated against open upstream PRs, `ruff` + `git apply --check` clean, uses registered `Envs` flags (zero raw `os.getenv`) and `test/registered/` unit tests, and passed live SM120 GPU `pytest` (**`619 passed, 273 subtests passed, 0 failed`** across all 16 patches). SM120-only custom kernels live in [`../kernels/`](../kernels/) and are intentionally excluded from upstream PR submission.
 
-See [`SUBMITTED_PRS.md`](SUBMITTED_PRS.md) for full Wave 1 + Wave 2 submission details, branch names, and verification commands.
+See [`SUBMITTED_PRS.md`](SUBMITTED_PRS.md) for full Wave 1 + Wave 2 + Wave 3 submission details, branch names, and verification commands.
 
 ---
 
-## Deduplication Audit (Already Open Upstream — Do NOT Duplicate)
+## Deduplication Audit (Already Open Upstream - Do NOT Duplicate)
 
 | Topic | Existing Upstream PR | Action |
 |---|---|---|
@@ -20,7 +20,7 @@ See [`SUBMITTED_PRS.md`](SUBMITTED_PRS.md) for full Wave 1 + Wave 2 submission d
 
 ---
 
-## Wave 1 — Universal Cross-GPU PRs (Live & Verified on SM120 GPU, `229 passed`)
+## Wave 1 - Universal Cross-GPU PRs (Live & Verified on SM120 GPU, `229 passed`)
 
 | # | Directory | Target Base | Portability | Upstream Status | Summary |
 |---|---|---|---|---|---|
@@ -33,7 +33,7 @@ See [`SUBMITTED_PRS.md`](SUBMITTED_PRS.md) for full Wave 1 + Wave 2 submission d
 
 ---
 
-## Wave 2 — Round 4 Universal Cross-GPU PRs (Live & Verified on SM120 GPU, `249 passed, 22 subtests`)
+## Wave 2 - Round 4 Universal Cross-GPU PRs (Live & Verified on SM120 GPU, `249 passed, 22 subtests`)
 
 All 4 `origin/main` patches (`pr10`, `pr12`, `pr13`, `pr14`) compose with **zero conflicts** alongside `#58716` (`pr09`) on `origin/main` (`95b98424`), and `pr11` composes with **zero conflicts** alongside `pr01` + `pr01b` on `#58344` (`9cc61807`).
 
@@ -44,6 +44,17 @@ All 4 `origin/main` patches (`pr10`, `pr12`, `pr13`, `pr14`) compose with **zero
 | **PR 12** | [`pr12_sglang_hc_l2_tiled_mix/`](pr12_sglang_hc_l2_tiled_mix/PR_DRAFT.md) | `origin/main` (`95b98424`) | Universal CUDA (`L2_cache_size`, SM80–SM120) | **OPEN:** [`sgl-project/sglang#58752`](https://github.com/sgl-project/sglang/pull/58752) (`13 passed`) | Dynamically tiles large-`M` (`rows > 2 * tile_rows`) HC `mix()` up-projection into L2-resident power-of-two slices (`1.15x–1.21x`, `-103..-268 ms` 64K/116K, `0` bit diffs, decode untouched; 0-conflict w/ `#58716`) |
 | **PR 13** | [`pr13_sglang_gdn_inline_prefold/`](pr13_sglang_gdn_inline_prefold/PR_DRAFT.md) | `origin/main` (`95b98424`) | Universal CUDA (`SM80–SM120`, zero-spill `BV=32`) | **OPEN:** [`sgl-project/sglang#58753`](https://github.com/sgl-project/sglang/pull/58753) (`131 passed, 13 subtests`) | Opt-in `SGLANG_GDN_INLINE_PREFOLD=1` (`Envs`) zero-spill persistent inline pre-fold for BF16 circular ReplaySSM rings with full drain/invalidation lifecycle (`-3.438 ms/step`, `+700 tok/s` @ `B=896`, `0` bit diffs) |
 | **PR 14** | [`pr14_sglang_gdn_flashinfer_skew_cp_dispatch/`](pr14_sglang_gdn_flashinfer_skew_cp_dispatch/PR_DRAFT.md) | `origin/main` (`95b98424`) | Universal CUDA (`_device_sm_count`, SM-aware) | **OPEN:** [`sgl-project/sglang#58751`](https://github.com/sgl-project/sglang/pull/58751) (`12 passed, 9 subtests`) | Caller-side SM-aware `use_cp=True` dispatch for skewed FlashInfer GDN prefill using existing host `extend_seq_lens_cpu` (`0` D2H sync, `+8.7%` skewed prefill, protects 70-SM GPUs; cites FlashInfer `#10741`) |
+
+---
+
+## Wave 3 - Round 5 Universal Cross-GPU PRs (Live & Verified on SM120 GPU, `141 passed, 159 subtests`)
+
+Each Wave-3 directory separates patches cleanly by target base so every `.patch` file passes clean `git apply --check` against its exact upstream branch with zero cross-branch conflicts.
+
+| # | Directory | Target Base | Portability | Upstream Status | Summary |
+|---|---|---|---|---|---|
+| **PR 15** | [`pr15_sglang_gdn_odd_ks_and_fused_swiglu_fp8_quant/`](pr15_sglang_gdn_odd_ks_and_fused_swiglu_fp8_quant/PR_DRAFT.md) | `0001`: `#55489` + `pr08`; `0002`: `origin/main` (`c2a1e441`) | Universal CUDA (`0001`: SM80-SM120; `0002`: SM89-SM120 w/ fallback) | **OPEN (`0002`):** [`sgl-project/sglang#59023`](https://github.com/sgl-project/sglang/pull/59023) (`26 passed`); **Offered on `#55489` (`0001`):** [comment](https://github.com/sgl-project/sglang/pull/55489#issuecomment-7799316271) (`27 passed, 159 subtests`) | `0001`: Fixes odd-`kS` (`kS % 2 == 1`) `gdn_verify_conv.cuh` window packing (`kS=5` channel `2c+1` bug) & extends widths to `(3,4,5,6,8,10,12,16)`; `0002`: Opt-in `SGLANG_FUSED_SWIGLU_FP8_QUANT=1` (`Envs`) 0-bit-diff CUDA SwiGLU + block-128 FP8 quant (`12x` faster on `I=512`, `0/0/0` bit diffs) |
+| **PR 16** | [`pr16_sglang_qsa_fp4_pack4_splitk_and_tiled_w4/`](pr16_sglang_qsa_fp4_pack4_splitk_and_tiled_w4/PR_DRAFT.md) | `0001`: `#58344` + `pr01` + `pr01b`; `0002`: `origin/main` + `#58750` (`pr10`) | Universal CUDA (`SM80-SM120`, dynamic `num_sms`) | **Offered on `#58344` (`0001`):** [comment](https://github.com/sgl-project/sglang/pull/58344#issuecomment-7799317253) (`36 passed`); **Offered on `#58750` (`0002`):** [comment](https://github.com/sgl-project/sglang/pull/58750#issuecomment-7799315227) (`52 passed`) | `0001`: Split-K `pack4` QSA FP4 sparse decode (`rows >= 240`, `pack == 4`, `1.53x-2.06x` at `B=10..60`, protects `W=10`); `0002`: Request-local tiled grouped verify MQA indexer (`W=10/12/16/24/32`, `0` bit diffs) |
 
 ---
 

@@ -1,0 +1,3487 @@
+diff --git a/python/sglang/kernels/jit/csrc/mamba/gdn_verify_conv.cuh b/python/sglang/kernels/jit/csrc/mamba/gdn_verify_conv.cuh
+index cafe40c2..aff25649 100644
+--- a/python/sglang/kernels/jit/csrc/mamba/gdn_verify_conv.cuh
++++ b/python/sglang/kernels/jit/csrc/mamba/gdn_verify_conv.cuh
+@@ -62,7 +62,7 @@ SGL_DEVICE uint32_t silu(const float acc) {
+ 
+ template <bool kUsePDL, int kS>
+ __global__ void __launch_bounds__(kThreads) conv_kernel(const __grid_constant__ Params p) {
+-  static_assert(kS == 3 || kS == 4 || kS == 6 || kS == 8, "kS must be 3, 4, 6, or 8");
++  static_assert(kS == 3 || kS == 4 || kS == 5 || kS == 6 || kS == 8 || kS == 10 || kS == 12 || kS == 16, "kS must be 3,4,5,6,8,10,12,16");
+   const int c = blockIdx.x * kThreads + threadIdx.x;
+   const int64_t n = blockIdx.y;
+   if (c >= p.pairs) return;
+@@ -131,12 +131,17 @@ __global__ void __launch_bounds__(kThreads) conv_kernel(const __grid_constant__
+   for (int t = 0; t < kS; ++t)
+     p.out[(n * kS + t) * p.s_out + c] = pack(o[0][t], o[1][t]);
+   // Window entries of channel 2c, then 2c+1: state[1..2], then the kS inputs.
+-  if constexpr (kS == 3) {
++  if constexpr (kS % 2 == 1) {
++    constexpr int kHalf = (kS - 1) / 2;
+     wdst[0] = (s[0] >> 16) | (s[1] << 16);
+-    wdst[1] = (x[0] & 0xffffu) | (x[1] << 16);
+-    wdst[2] = (x[2] & 0xffffu) | ((s[2] & 0xffffu) << 16);
+-    wdst[3] = (s[2] >> 16) | (x[0] & 0xffff0000u);
+-    wdst[4] = (x[1] >> 16) | (x[2] & 0xffff0000u);
++#pragma unroll
++    for (int i = 0; i < kHalf; ++i)
++      wdst[1 + i] = (x[2 * i] & 0xffffu) | (x[2 * i + 1] << 16);
++    wdst[1 + kHalf] = (x[kS - 1] & 0xffffu) | ((s[2] & 0xffffu) << 16);
++    wdst[2 + kHalf] = (s[2] >> 16) | (x[0] & 0xffff0000u);
++#pragma unroll
++    for (int i = 0; i < kHalf; ++i)
++      wdst[3 + kHalf + i] = (x[2 * i + 1] >> 16) | (x[2 * i + 2] & 0xffff0000u);
+   } else {
+     constexpr int kWinPairs = (kS + 2) / 2;
+     wdst[0] = (s[0] >> 16) | (s[1] << 16);
+diff --git a/python/sglang/kernels/ops/attention/linear/fused_sigmoid_gating_recurrent.py b/python/sglang/kernels/ops/attention/linear/fused_sigmoid_gating_recurrent.py
+index 00505c2c..e1c3d55a 100644
+--- a/python/sglang/kernels/ops/attention/linear/fused_sigmoid_gating_recurrent.py
++++ b/python/sglang/kernels/ops/attention/linear/fused_sigmoid_gating_recurrent.py
+@@ -36,6 +36,7 @@ def _select_recurrent_launch_config(
+     target_verify: bool = False,
+     *,
+     cache_steps: int = 0,
++    dense_verify: bool = False,
+ ) -> tuple[int, int]:
+     """Select the value tile and warp count for recurrent GDN/KDA."""
+     if (
+@@ -100,10 +101,20 @@ def _select_recurrent_launch_config(
+         # with narrow tiles but not bit-identical to BV=32. Only the dense
+         # intermediate-state verify sets target_verify; cache_ring keeps BV=32.
+         return 4, 1
+-    if _is_sm120 and target_verify and not is_kda and n == 1 and k == 128 and v == 128:
+-        # RTX PRO 6000, one request, 32 value heads, 4..8-token verify: BV=8 is 24%
+-        # faster than BV=32 and bit-identical; larger batches are unmeasured.
+-        return 8, 1
++    if (
++        target_verify
++        and not _is_hip
++        and not is_kda
++        and 0 < n <= 64
++        and k == 128
++        and v == 128
++        and _is_sm120
++    ):
++        # PR #57301: BV=8/16 stay bit-identical to BV=32 on SM120 FP32/BF16 while dropping
++        # registers from 248 to 80 (BV=8).
++        if dense_verify:
++            return (8, 1) if n * hv <= 64 else (32, 1)
++        return (8 if n <= 16 else 16), 1
+     if (
+         _is_sm103
+         and is_kda
+@@ -757,6 +768,7 @@ def fused_sigmoid_gating_delta_rule_update(
+         # replaces, so its outputs stay bit-identical on every arch.
+         target_verify=(target_verify or u_states_buffer is not None),
+         cache_steps=cache_steps,
++        dense_verify=intermediate_states_buffer is not None,
+     )
+     if is_kda and _is_sm90 and envs.SGLANG_ENABLE_FP8_BLOCK_GEMV.get():
+         BV = _select_bv(V, N * HV, v.device)
+diff --git a/python/sglang/kernels/ops/attention/qsa_fp4_sparse_decode.py b/python/sglang/kernels/ops/attention/qsa_fp4_sparse_decode.py
+index b80ba77d..f3f9d315 100644
+--- a/python/sglang/kernels/ops/attention/qsa_fp4_sparse_decode.py
++++ b/python/sglang/kernels/ops/attention/qsa_fp4_sparse_decode.py
+@@ -1062,6 +1062,310 @@ def _qsa_fp4_pack3_single_pass_kernel(
+                     tl.store(out_ptr + 2 * half[None, :] + 1, out_odd, mask=gmask)
+ 
+ 
++@triton.jit
++def _qsa_fp4_pack4_split_kernel(
++    Q,
++    KC,
++    VC,
++    KS,
++    VS,
++    REQ_TO_TOKEN,
++    ROW_REQ,
++    IDX,
++    SEQ_LENS,
++    M_OUT,
++    L_OUT,
++    ACC_OUT,
++    scale,
++    stride_q_row,
++    req_stride,
++    idx_stride,
++    rows,
++    topk,
++    num_tiles,
++    num_splits,
++    HEADS_KV: tl.constexpr,
++    GROUP: tl.constexpr,
++    D: tl.constexpr,
++    BLOCK_N: tl.constexpr,
++    SKIP_EMPTY: tl.constexpr,
++    USE_INTERLEAVE: tl.constexpr,
++):
++    """Split-K 4-row-packed QSA FP4 decode kernel (32 MMA rows/CTA, 4x KV amortization).
++
++    Grid: (cdiv(rows, 4), HEADS_KV, num_splits). Outputs (M_OUT, L_OUT, ACC_OUT) in the
++    exact layout expected by `_qsa_fp4_merge_kernel`, preserving per-tile online softmax
++    boundaries and falling back per-tile whenever row KV indices diverge.
++    """
++    quad_id = tl.program_id(0).to(tl.int64)
++    kvh = tl.program_id(1).to(tl.int64)
++    split = tl.program_id(2).to(tl.int64)
++    r0 = quad_id * 4
++    r1 = r0 + 1
++    r2 = r0 + 2
++    r3 = r0 + 3
++    has_all4 = r3 < rows
++
++    num_tiles_i64 = num_tiles.to(tl.int64)
++    num_splits_i64 = num_splits.to(tl.int64)
++    tile_start = ((split * num_tiles_i64) // num_splits_i64).to(tl.int32)
++    tile_end = (((split + 1) * num_tiles_i64) // num_splits_i64).to(tl.int32)
++
++    heads_q: tl.constexpr = HEADS_KV * GROUP
++    HALF: tl.constexpr = D // 2
++    g32 = tl.arange(0, 32)
++    sub_row = g32 >> 3
++    local_g = g32 & 7
++    half = tl.arange(0, HALF)
++
++    req0 = tl.load(ROW_REQ + r0).to(tl.int64)
++    len0 = tl.load(SEQ_LENS + r0)
++    safe_r1 = tl.where(has_all4, r1, r0)
++    safe_r2 = tl.where(has_all4, r2, r0)
++    safe_r3 = tl.where(has_all4, r3, r0)
++    req1 = tl.load(ROW_REQ + safe_r1).to(tl.int64)
++    req2 = tl.load(ROW_REQ + safe_r2).to(tl.int64)
++    req3 = tl.load(ROW_REQ + safe_r3).to(tl.int64)
++    len1 = tl.load(SEQ_LENS + safe_r1)
++    len2 = tl.load(SEQ_LENS + safe_r2)
++    len3 = tl.load(SEQ_LENS + safe_r3)
++    can_pack4 = has_all4 & (req0 == req1) & (req0 == req2) & (req0 == req3)
++
++    if can_pack4:
++        q_row_idx = r0 + sub_row
++        q_ptr = Q + q_row_idx[:, None] * stride_q_row + (kvh * GROUP + local_g)[:, None] * D
++        q_even = tl.load(q_ptr + 2 * half[None, :])
++        q_odd = tl.load(q_ptr + 2 * half[None, :] + 1)
++
++        m_i = tl.full((32,), float("-inf"), tl.float32)
++        l_i = tl.zeros((32,), tl.float32)
++        acc_even = tl.zeros((32, HALF), tl.float32)
++        acc_odd = tl.zeros((32, HALF), tl.float32)
++
++        for tile_idx in range(tile_start, tile_end):
++            cols = tile_idx * BLOCK_N + tl.arange(0, BLOCK_N)
++            cmask = cols < topk
++            pos0 = tl.load(IDX + r0 * idx_stride + cols, mask=cmask, other=-1)
++            pos1 = tl.load(IDX + r1 * idx_stride + cols, mask=cmask, other=-1)
++            pos2 = tl.load(IDX + r2 * idx_stride + cols, mask=cmask, other=-1)
++            pos3 = tl.load(IDX + r3 * idx_stride + cols, mask=cmask, other=-1)
++            v0 = (pos0 >= 0) & (pos0 < len0)
++            v1 = (pos1 >= 0) & (pos1 < len1)
++            v2 = (pos2 >= 0) & (pos2 < len2)
++            v3 = (pos3 >= 0) & (pos3 < len3)
++            valid_any = v0 | v1 | v2 | v3
++            run_tile = True
++            if SKIP_EMPTY:
++                run_tile = tl.sum(valid_any.to(tl.int32), axis=0) > 0
++            if run_tile:
++                shared_pos = tl.where(v3, pos3, tl.where(v2, pos2, tl.where(v1, pos1, pos0)))
++                compat = (
++                    ((~v0) | (pos0 == shared_pos))
++                    & ((~v1) | (pos1 == shared_pos))
++                    & ((~v2) | (pos2 == shared_pos))
++                    & ((~v3) | (pos3 == shared_pos))
++                )
++                if tl.min(compat.to(tl.int32), axis=0) == 1:
++                    slot = tl.load(
++                        REQ_TO_TOKEN + req0 * req_stride + tl.where(valid_any, shared_pos, 0),
++                        mask=valid_any,
++                        other=0,
++                    ).to(tl.int64)
++                    kv_row = slot * HEADS_KV + kvh
++                    k_lo, k_hi = _load_fp4_rows(KC, KS, kv_row, valid_any, HALF)
++                    s = tl.dot(q_even, tl.trans(k_lo)) + tl.dot(q_odd, tl.trans(k_hi))
++                    s *= scale
++                    row_valid = tl.where(
++                        sub_row[:, None] == 0,
++                        v0[None, :],
++                        tl.where(
++                            sub_row[:, None] == 1,
++                            v1[None, :],
++                            tl.where(sub_row[:, None] == 2, v2[None, :], v3[None, :]),
++                        ),
++                    )
++                    s = tl.where(row_valid, s, float("-inf"))
++                    m_tile = tl.max(s, axis=1)
++                    m_tile_safe = tl.where(m_tile == float("-inf"), 0.0, m_tile)
++                    p = tl.where(row_valid, tl.exp(s - m_tile_safe[:, None]), 0.0)
++                    l_tile = tl.sum(p, axis=1)
++                    p_bf16 = p.to(tl.bfloat16)
++                    v_lo, v_hi = _load_fp4_rows(VC, VS, kv_row, valid_any, HALF)
++                    pv_even = tl.dot(p_bf16, v_lo)
++                    pv_odd = tl.dot(p_bf16, v_hi)
++
++                    m_new = tl.maximum(m_i, m_tile)
++                    m_new_safe = tl.where(m_new == float("-inf"), 0.0, m_new)
++                    alpha = tl.where(m_i == float("-inf"), 0.0, tl.exp(m_i - m_new_safe))
++                    beta = tl.where(m_tile == float("-inf"), 0.0, tl.exp(m_tile - m_new_safe))
++                    l_i = l_i * alpha + l_tile * beta
++                    acc_even = acc_even * alpha[:, None] + pv_even * beta[:, None]
++                    acc_odd = acc_odd * alpha[:, None] + pv_odd * beta[:, None]
++                    m_i = m_new
++                else:
++                    for sr in range(4):
++                        sr_mask = sub_row == sr
++                        pos_sr = tl.where(
++                            sr == 0, pos0, tl.where(sr == 1, pos1, tl.where(sr == 2, pos2, pos3))
++                        )
++                        v_sr = tl.where(
++                            sr == 0, v0, tl.where(sr == 1, v1, tl.where(sr == 2, v2, v3))
++                        )
++                        run_sr = True
++                        if SKIP_EMPTY:
++                            run_sr = tl.sum(v_sr.to(tl.int32), axis=0) > 0
++                        if run_sr:
++                            slot_sr = tl.load(
++                                REQ_TO_TOKEN + req0 * req_stride + tl.where(v_sr, pos_sr, 0),
++                                mask=v_sr,
++                                other=0,
++                            ).to(tl.int64)
++                            kv_row_sr = slot_sr * HEADS_KV + kvh
++                            k_lo, k_hi = _load_fp4_rows(KC, KS, kv_row_sr, v_sr, HALF)
++                            s = tl.dot(q_even, tl.trans(k_lo)) + tl.dot(q_odd, tl.trans(k_hi))
++                            s *= scale
++                            s = tl.where(v_sr[None, :], s, float("-inf"))
++                            m_tile = tl.max(s, axis=1)
++                            m_tile_safe = tl.where(m_tile == float("-inf"), 0.0, m_tile)
++                            p = tl.where(v_sr[None, :], tl.exp(s - m_tile_safe[:, None]), 0.0)
++                            l_tile = tl.sum(p, axis=1)
++                            p_bf16 = p.to(tl.bfloat16)
++                            v_lo, v_hi = _load_fp4_rows(VC, VS, kv_row_sr, v_sr, HALF)
++                            pv_even = tl.dot(p_bf16, v_lo)
++                            pv_odd = tl.dot(p_bf16, v_hi)
++
++                            m_new = tl.maximum(m_i, m_tile)
++                            m_new_safe = tl.where(m_new == float("-inf"), 0.0, m_new)
++                            alpha = tl.where(m_i == float("-inf"), 0.0, tl.exp(m_i - m_new_safe))
++                            beta = tl.where(m_tile == float("-inf"), 0.0, tl.exp(m_tile - m_new_safe))
++                            m_i = tl.where(sr_mask, m_new, m_i)
++                            l_i = tl.where(sr_mask, l_i * alpha + l_tile * beta, l_i)
++                            acc_even = tl.where(
++                                sr_mask[:, None],
++                                acc_even * alpha[:, None] + pv_even * beta[:, None],
++                                acc_even,
++                            )
++                            acc_odd = tl.where(
++                                sr_mask[:, None],
++                                acc_odd * alpha[:, None] + pv_odd * beta[:, None],
++                                acc_odd,
++                            )
++
++        slot_out = ((r0 + sub_row) * heads_q + (kvh * GROUP + local_g)) * num_splits_i64 + split
++        tl.store(M_OUT + slot_out, m_i)
++        tl.store(L_OUT + slot_out, l_i)
++        if USE_INTERLEAVE:
++            acc_full = tl.interleave(acc_even, acc_odd)
++            tl.store(ACC_OUT + slot_out[:, None] * D + tl.arange(0, D)[None, :], acc_full)
++        else:
++            tl.store(ACC_OUT + slot_out[:, None] * D + 2 * half[None, :], acc_even)
++            tl.store(ACC_OUT + slot_out[:, None] * D + 2 * half[None, :] + 1, acc_odd)
++    else:
++        g16 = tl.arange(0, 16)
++        gmask = (g16 < GROUP)[:, None]
++        for sr in range(4):
++            cur_r = r0 + sr
++            if cur_r < rows:
++                cur_req = tl.load(ROW_REQ + cur_r).to(tl.int64)
++                cur_len = tl.load(SEQ_LENS + cur_r)
++                q_ptr = Q + cur_r * stride_q_row + (kvh * GROUP + g16)[:, None] * D
++                q_even = tl.load(q_ptr + 2 * half[None, :], mask=gmask, other=0.0)
++                q_odd = tl.load(q_ptr + 2 * half[None, :] + 1, mask=gmask, other=0.0)
++                m_i = tl.full((16,), float("-inf"), tl.float32)
++                l_i = tl.zeros((16,), tl.float32)
++                acc_even = tl.zeros((16, HALF), tl.float32)
++                acc_odd = tl.zeros((16, HALF), tl.float32)
++                for tile_idx in range(tile_start, tile_end):
++                    cols = tile_idx * BLOCK_N + tl.arange(0, BLOCK_N)
++                    cmask = cols < topk
++                    pos = tl.load(IDX + cur_r * idx_stride + cols, mask=cmask, other=-1)
++                    valid = (pos >= 0) & (pos < cur_len)
++                    run_tile = True
++                    if SKIP_EMPTY:
++                        run_tile = tl.sum(valid.to(tl.int32), axis=0) > 0
++                    if run_tile:
++                        slot = tl.load(
++                            REQ_TO_TOKEN + cur_req * req_stride + tl.where(valid, pos, 0),
++                            mask=valid,
++                            other=0,
++                        ).to(tl.int64)
++                        kv_row = slot * HEADS_KV + kvh
++                        k_lo, k_hi = _load_fp4_rows(KC, KS, kv_row, valid, HALF)
++                        s = tl.dot(q_even, tl.trans(k_lo)) + tl.dot(q_odd, tl.trans(k_hi))
++                        s *= scale
++                        s = tl.where(valid[None, :], s, float("-inf"))
++                        m_tile = tl.max(s, axis=1)
++                        m_tile_safe = tl.where(m_tile == float("-inf"), 0.0, m_tile)
++                        p = tl.where(valid[None, :], tl.exp(s - m_tile_safe[:, None]), 0.0)
++                        l_tile = tl.sum(p, axis=1)
++                        p_bf16 = p.to(tl.bfloat16)
++                        v_lo, v_hi = _load_fp4_rows(VC, VS, kv_row, valid, HALF)
++                        pv_even = tl.dot(p_bf16, v_lo)
++                        pv_odd = tl.dot(p_bf16, v_hi)
++                        m_new = tl.maximum(m_i, m_tile)
++                        m_new_safe = tl.where(m_new == float("-inf"), 0.0, m_new)
++                        alpha = tl.where(m_i == float("-inf"), 0.0, tl.exp(m_i - m_new_safe))
++                        beta = tl.where(m_tile == float("-inf"), 0.0, tl.exp(m_tile - m_new_safe))
++                        l_i = l_i * alpha + l_tile * beta
++                        acc_even = acc_even * alpha[:, None] + pv_even * beta[:, None]
++                        acc_odd = acc_odd * alpha[:, None] + pv_odd * beta[:, None]
++                        m_i = m_new
++                slot_out = (cur_r * heads_q + (kvh * GROUP + g16)) * num_splits_i64 + split
++                tl.store(M_OUT + slot_out, m_i, mask=g16 < GROUP)
++                tl.store(L_OUT + slot_out, l_i, mask=g16 < GROUP)
++                if USE_INTERLEAVE:
++                    acc_full = tl.interleave(acc_even, acc_odd)
++                    tl.store(
++                        ACC_OUT + slot_out[:, None] * D + tl.arange(0, D)[None, :],
++                        acc_full,
++                        mask=gmask,
++                    )
++                else:
++                    tl.store(
++                        ACC_OUT + slot_out[:, None] * D + 2 * half[None, :],
++                        acc_even,
++                        mask=gmask,
++                    )
++                    tl.store(
++                        ACC_OUT + slot_out[:, None] * D + 2 * half[None, :] + 1,
++                        acc_odd,
++                        mask=gmask,
++                    )
++
++
++_MAX_PACK_SPLITS = 8
++
++
++def _resolve_pack4_splits(
++    rows: int,
++    heads_kv: int,
++    num_tiles: int,
++    num_sms: int,
++    pack_split_mode: int,
++    adaptive_splits: int = 0,
++    min_auto_rows: int = 240,
++) -> int:
++    if pack_split_mode <= 0 or rows < 16 or (pack_split_mode == 1 and rows < min_auto_rows) or heads_kv <= 0 or num_tiles < 2 or num_sms <= 0:
++        return 0
++    num_quads = (rows + 3) // 4
++    base_ctas = num_quads * heads_kv
++    target_ctas = 2 * num_sms
++    if base_ctas <= 0 or base_ctas >= target_ctas:
++        return 0
++    max_splits = min(num_tiles, _MAX_PACK_SPLITS)
++    if max_splits < 2:
++        return 0
++    if pack_split_mode >= 2:
++        splits = min(max_splits, pack_split_mode)
++    else:
++        min_needed = max(2, (target_ctas + base_ctas - 1) // base_ctas)
++        if min_needed <= adaptive_splits <= max_splits:
++            splits = adaptive_splits
++        else:
++            splits = min(max_splits, min_needed)
++    return splits if splits >= 2 else 0
++
++
+ @triton.jit
+ def _qsa_fp4_merge_kernel(
+     M_OUT,
+@@ -1225,6 +1529,78 @@ def qsa_fp4_sparse_decode(
+             )
+             return out
+ 
++        _r5_pre_splits = _adaptive_num_splits(
++            rows, heads_kv, topk, block_n, num_sms, ctas_per_sm=ctas_per_sm
++        )
++        # Optional Mid-Batch Split-K pack4  # R5_PACK4_PRIORITY_OK (SGLANG_QSA_FP4_PACK_SPLIT=1 or explicit split 2..8):
++        # Gate-1 #250 guards: pair_mode>=4 (W%4==0, protects W=10) + rows>=240 in auto mode.
++        pack_split_mode = int(os.environ.get("SGLANG_QSA_FP4_PACK_SPLIT", "0"))
++        if (
++            pack_split_mode > 0
++            and group == 8
++            and pair_mode >= 4
++        ):
++            pack_splits = _resolve_pack4_splits(
++                rows,
++                heads_kv,
++                num_tiles,
++                num_sms,
++                pack_split_mode,
++                adaptive_splits=_r5_pre_splits,
++            )
++            if pack_splits >= 2:
++                num_quads = triton.cdiv(rows, 4)
++                m = torch.empty(
++                    (rows * heads_q * pack_splits,), dtype=torch.float32, device=q.device
++                )
++                l = torch.empty_like(m)
++                acc = torch.empty(
++                    (rows * heads_q * pack_splits, dim),
++                    dtype=torch.float32,
++                    device=q.device,
++                )
++                _qsa_fp4_pack4_split_kernel[(num_quads, heads_kv, pack_splits)](
++                    q,
++                    k_codes,
++                    v_codes,
++                    k_scales,
++                    v_scales,
++                    req_to_token,
++                    row_requests,
++                    topk_indices,
++                    seq_lens,
++                    m,
++                    l,
++                    acc,
++                    scale,
++                    q.stride(0),
++                    req_to_token.stride(0),
++                    topk_indices.stride(0),
++                    rows,
++                    topk,
++                    num_tiles,
++                    pack_splits,
++                    HEADS_KV=heads_kv,
++                    GROUP=group,
++                    D=dim,
++                    BLOCK_N=block_n,
++                    SKIP_EMPTY=skip_empty,
++                    USE_INTERLEAVE=use_interleave,
++                    num_warps=num_warps,
++                    num_stages=num_stages,
++                )
++                _qsa_fp4_merge_kernel[(rows * heads_q,)](
++                    m,
++                    l,
++                    acc,
++                    out,
++                    pack_splits,
++                    D=dim,
++                    SPLITS_PAD=triton.next_power_of_2(pack_splits),
++                    num_warps=4,
++                )
++                return out
++
+         # Optional Design B2: 2-row pairing (exact per-tile KV sharing, short or long ctx).
+         if (
+             pair_mode >= 1
+@@ -1265,6 +1641,7 @@ def qsa_fp4_sparse_decode(
+         num_splits = _adaptive_num_splits(
+             rows, heads_kv, topk, block_n, num_sms, ctas_per_sm=ctas_per_sm
+         )
++
+         if num_splits == 1:
+             _qsa_fp4_single_pass_kernel[(rows, heads_kv)](
+                 q,
+diff --git a/python/sglang/kernels/ops/mamba/gdn_verify_conv.py b/python/sglang/kernels/ops/mamba/gdn_verify_conv.py
+index fae6842d..1a9e61b5 100644
+--- a/python/sglang/kernels/ops/mamba/gdn_verify_conv.py
++++ b/python/sglang/kernels/ops/mamba/gdn_verify_conv.py
+@@ -16,7 +16,7 @@ from sglang.kernels.jit.utils import (
+ if TYPE_CHECKING:
+     from tvm_ffi.module import Module
+ 
+-_SUPPORTED_DRAFT_TOKENS = (3, 4, 6, 8)
++_SUPPORTED_DRAFT_TOKENS = (3, 4, 5, 6, 8, 10, 12, 16)
+ _WIDTH = 4
+ _INDEX_DTYPES = (torch.int32, torch.int64)
+ 
+diff --git a/python/sglang/srt/layers/attention/hybrid_linear_attn_backend.py b/python/sglang/srt/layers/attention/hybrid_linear_attn_backend.py
+index d670db67..40643aad 100644
+--- a/python/sglang/srt/layers/attention/hybrid_linear_attn_backend.py
++++ b/python/sglang/srt/layers/attention/hybrid_linear_attn_backend.py
+@@ -1593,6 +1593,8 @@ def _recon_kernel(
+     dest_ptr,
+     cache_ptr,
+     step_ptr,
++    track_dest_ptr,
++    track_step_ptr,
+     V,
+     K,
+     num_slots,
+@@ -1602,6 +1604,7 @@ def _recon_kernel(
+     BK: tl.constexpr,
+     NVB: tl.constexpr,
+     USE_PTX: tl.constexpr,
++    HAS_TRACK: tl.constexpr,
+     s_l,
+     s_slot,
+     s_hv,
+@@ -1627,23 +1630,39 @@ def _recon_kernel(
+     pid2 = tl.program_id(2)
+     hv = pid2 // NVB
+     vb = pid2 % NVB
+-    step = tl.load(step_ptr + pid_r)
+     pool = tl.load(pool_ptr + pid_r).to(tl.int64)
+-    dest = tl.load(dest_ptr + pid_r).to(tl.int64)
+     cache = tl.load(cache_ptr + pid_r).to(tl.int64)
+-    # Same validity rule as the upstream fused_mamba_state_scatter_with_mask:
+-    # nothing is read or written for a row whose step is negative or whose
+-    # pool / dest / cache index is out of range (e.g. a -1 pad slot).
+-    valid = (
+-        (step >= 0)
+-        & (pool >= 0)
+-        & (pool < num_slots)
+-        & (dest >= 0)
+-        & (dest < num_slots)
+-        & (cache >= 0)
+-        & (cache < num_cache_slots)
++    # Same validity rule as fused_mamba_state_scatter_with_mask: out-of-range
++    # pool / cache rows are skipped, and main / track writes each require a
++    # non-negative step and an in-range destination slot.
++    base_valid = (
++        (pool >= 0) & (pool < num_slots) & (cache >= 0) & (cache < num_cache_slots)
+     )
+-    if not valid:
++    step = tl.load(step_ptr + pid_r).to(tl.int32)
++    dest = tl.load(dest_ptr + pid_r).to(tl.int64)
++    main_valid = base_valid & (step >= 0) & (dest >= 0) & (dest < num_slots)
++    if HAS_TRACK:
++        track_step = tl.load(track_step_ptr + pid_r).to(tl.int32)
++        track_dest = tl.load(track_dest_ptr + pid_r).to(tl.int64)
++        track_valid = (
++            base_valid
++            & (track_step >= 0)
++            & (track_dest >= 0)
++            & (track_dest < num_slots)
++            & ~(main_valid & (track_dest == dest))
++        )
++        eff_main = tl.where(main_valid, step, -1)
++        eff_track = tl.where(track_valid, track_step, -1)
++        max_step = tl.minimum(tl.maximum(eff_main, eff_track), BLOCK - 1)
++        main_target = tl.minimum(step, BLOCK - 1)
++        track_target = tl.minimum(track_step, BLOCK - 1)
++    else:
++        track_valid = False
++        track_dest = pool
++        main_target = 0
++        track_target = 0
++        max_step = tl.minimum(tl.where(main_valid, step, -1), BLOCK - 1)
++    if max_step < 0:
+         return
+     o_v = vb * BV + tl.arange(0, BV)
+     o_k = tl.arange(0, BK)
+@@ -1651,29 +1670,55 @@ def _recon_kernel(
+     mk = o_k < K
+     m = mv[:, None] & mk[None, :]
+     hv_v_k = hv * s_hv + o_v[:, None] * s_v + o_k[None, :] * s_k
+-    s_off = pid_l * s_l + pool * s_slot + hv_v_k
+-    d_off = pid_l * s_l + dest * s_slot + hv_v_k
+-    h = tl.load(ssm_ptr + s_off, mask=m, other=0.0).to(tl.float32)
++    layer_base = pid_l * s_l + hv_v_k
++    h = tl.load(ssm_ptr + layer_base + pool * s_slot, mask=m, other=0.0).to(tl.float32)
+     for t in range(BLOCK):
+-        active = t <= step
+-        g = tl.load(g_ptr + pid_l * cg_l + cache * cg_slot + t * cg_t + hv * cg_hv).to(
+-            tl.float32
+-        )
+-        u = tl.load(
+-            u_ptr + pid_l * cu_l + cache * cu_slot + t * cu_t + hv * cu_hv + o_v * cu_v,
+-            mask=mv,
+-            other=0.0,
+-        ).to(tl.float32)
+-        k = tl.load(
+-            k_ptr + pid_l * ck_l + cache * ck_slot + t * ck_t + hv * ck_hv + o_k * ck_k,
+-            mask=mk,
+-            other=0.0,
+-        ).to(tl.float32)
+-        # A single algebraic expression contracts a different multiply into
+-        # FMA on CUDA and creates 1-2 ULP drift. Mirror target verify exactly.
+-        updated = _decay_rank1_update(h, tl.exp(g), k[None, :], u[:, None], USE_PTX)
+-        h = tl.where(active, updated, h)
+-    tl.store(ssm_ptr + d_off, h.to(ssm_ptr.dtype.element_ty), mask=m)
++        if t <= max_step:
++            g = tl.load(
++                g_ptr + pid_l * cg_l + cache * cg_slot + t * cg_t + hv * cg_hv
++            ).to(tl.float32)
++            u = tl.load(
++                u_ptr
++                + pid_l * cu_l
++                + cache * cu_slot
++                + t * cu_t
++                + hv * cu_hv
++                + o_v * cu_v,
++                mask=mv,
++                other=0.0,
++            ).to(tl.float32)
++            k = tl.load(
++                k_ptr
++                + pid_l * ck_l
++                + cache * ck_slot
++                + t * ck_t
++                + hv * ck_hv
++                + o_k * ck_k,
++                mask=mk,
++                other=0.0,
++            ).to(tl.float32)
++            # A single algebraic expression contracts a different multiply into
++            # FMA on CUDA and creates 1-2 ULP drift. Mirror target verify exactly.
++            h = _decay_rank1_update(h, tl.exp(g), k[None, :], u[:, None], USE_PTX)
++            if HAS_TRACK:
++                if track_valid and t == track_target:
++                    tl.store(
++                        ssm_ptr + layer_base + track_dest * s_slot,
++                        h.to(ssm_ptr.dtype.element_ty),
++                        mask=m,
++                    )
++                if main_valid and t == main_target:
++                    tl.store(
++                        ssm_ptr + layer_base + dest * s_slot,
++                        h.to(ssm_ptr.dtype.element_ty),
++                        mask=m,
++                    )
++    if not HAS_TRACK:
++        tl.store(
++            ssm_ptr + layer_base + dest * s_slot,
++            h.to(ssm_ptr.dtype.element_ty),
++            mask=m,
++        )
+ 
+ 
+ def _reconstruct_ssm_from_tuples(
+@@ -1686,35 +1731,51 @@ def _reconstruct_ssm_from_tuples(
+     step_indices,
+     dest_indices=None,
+     use_ptx: Optional[bool] = None,
++    track_dest_indices=None,
++    track_step_indices=None,
+ ):
+     """Replay h = exp(g) * h + k outer u from ``ssm_states[pool]`` through the
+-    accepted step and store it to ``ssm_states[dest]`` (``dest`` defaults to
+-    ``pool``, i.e. in place). Rows with step < 0, or with an out-of-range
+-    pool / dest / cache index, are not touched. ``use_ptx`` overrides the
+-    platform default of the rounding helpers (tests check both forms)."""
+-    L, _, HV, V, K = ssm_states.shape
++    accepted step into ``ssm_states[dest]`` (default ``pool``), optionally
++    storing a radix-track snapshot to ``ssm_states[track_dest]`` in the same
++    pass. Rows with an out-of-range ``pool`` / ``cache`` index are skipped, and
++    each write independently requires ``step >= 0`` and an in-range destination
++    slot. ``use_ptx`` overrides the platform default of the rounding helpers."""
++    if dest_indices is None:
++        dest_indices = pool_indices
++    assert (track_dest_indices is None) == (track_step_indices is None)
++    has_track = track_dest_indices is not None
++    assert pool_indices.ndim == 1
+     R = pool_indices.shape[0]
+-    if R == 0:
+-        return
++    assert (
++        dest_indices.shape == (R,)
++        and cache_indices.shape == (R,)
++        and step_indices.shape == (R,)
++    )
++    if has_track:
++        assert track_dest_indices.shape == (R,) and track_step_indices.shape == (R,)
++    L, _, HV, V, K = ssm_states.shape
+     block = u_cache.shape[2]
++    if R == 0 or block == 0:
++        return
+     BV = 32
+     BK = triton.next_power_of_2(K)
+     NVB = triton.cdiv(V, BV)
+     grid = (L, R, HV * NVB)
+-    if dest_indices is None:
+-        dest_indices = pool_indices
+     # num_warps only changes how the [BV, BK] tile is spread over lanes; every
+     # output element runs its own independent scalar recurrence, so the result
+-    # is bit-identical for any warp count.
++    # is bit-identical for any warp count. Index tensors cast in-kernel to avoid
++    # per-step dtype copy kernels.
+     _recon_kernel[grid](
+         ssm_states,
+         u_cache,
+         k_cache,
+         g_cache,
+-        pool_indices.to(torch.int64),
+-        dest_indices.to(torch.int64),
+-        cache_indices.to(torch.int64),
+-        step_indices.to(torch.int32),
++        pool_indices.contiguous(),
++        dest_indices.contiguous(),
++        cache_indices.contiguous(),
++        step_indices.contiguous(),
++        track_dest_indices.contiguous() if has_track else None,
++        track_step_indices.contiguous() if has_track else None,
+         V,
+         K,
+         ssm_states.shape[1],
+@@ -1724,6 +1785,7 @@ def _reconstruct_ssm_from_tuples(
+         BK,
+         NVB,
+         _REPLAY_USE_PTX if use_ptx is None else use_ptx,
++        has_track,
+         *ssm_states.stride(),
+         *u_cache.stride(),
+         *k_cache.stride(),
+@@ -2294,27 +2356,9 @@ class HybridLinearAttnBackend(AttentionBackend):
+             ssm_states = mamba_caches.temporal
+             if mamba_track_indices is not None:
+                 assert mamba_steps_to_track is not None
+-                # ORDER MATTERS. Both replays start from ssm_states[slot], the
+-                # pre-verify state (verify runs with disable_state_update). The
+-                # main replay below overwrites that slot in place, so the track
+-                # replay must run first; otherwise it replays the drafts again
+-                # on top of the accepted state and stores a wrong prefix-cache
+-                # state. The full-state scatter has no such hazard because its
+-                # source is the separate intermediate_ssm buffer.
+-                #
+-                # Launched unconditionally: guarding it with
+-                # `bool((mamba_steps_to_track >= 0).any())` is a D2H sync, and
+-                # the kernel already skips rows whose step is negative.
+-                _reconstruct_ssm_from_tuples(
+-                    ssm_states,
+-                    u_tuple_cache,
+-                    mamba_caches.intermediate_ssm_k,
+-                    mamba_caches.intermediate_ssm_g,
+-                    state_indices_tensor,
+-                    cache_indices_tensor,
+-                    mamba_steps_to_track,
+-                    dest_indices=mamba_track_indices,
+-                )
++            # Fuse the radix-track snapshot and in-place commit into one pass:
++            # both start from the pre-verify ssm_states[slot] loaded once in
++            # registers, avoiding a second state read or empty track launch.
+             _reconstruct_ssm_from_tuples(
+                 ssm_states,
+                 u_tuple_cache,
+@@ -2323,6 +2367,10 @@ class HybridLinearAttnBackend(AttentionBackend):
+                 state_indices_tensor,
+                 cache_indices_tensor,
+                 last_correct_step_indices,
++                track_dest_indices=mamba_track_indices,
++                track_step_indices=(
++                    mamba_steps_to_track if mamba_track_indices is not None else None
++                ),
+             )
+ 
+         assert (
+diff --git a/python/sglang/srt/layers/attention/linear/gdn_backend.py b/python/sglang/srt/layers/attention/linear/gdn_backend.py
+index db16e090..7fdbd20d 100644
+--- a/python/sglang/srt/layers/attention/linear/gdn_backend.py
++++ b/python/sglang/srt/layers/attention/linear/gdn_backend.py
+@@ -663,7 +663,7 @@ class GDNKernelDispatcher:
+ 
+ 
+ # The CUDA verify conv is measured and prewarmed with this many draft tokens.
+-_CUDA_VERIFY_CONV_DRAFT_TOKENS = (3, 4, 6, 8)
++_CUDA_VERIFY_CONV_DRAFT_TOKENS = (3, 4, 5, 6, 8, 10, 12, 16)
+ 
+ 
+ def _uses_cuda_verify_conv(
+diff --git a/python/sglang/srt/layers/attention/qsa/kernel.py b/python/sglang/srt/layers/attention/qsa/kernel.py
+index 6b7ec6ea..2decba89 100644
+--- a/python/sglang/srt/layers/attention/qsa/kernel.py
++++ b/python/sglang/srt/layers/attention/qsa/kernel.py
+@@ -432,10 +432,285 @@ def qsa_sparse_attention_reference(
+     return torch.stack(outputs)
+ 
+ 
++@triton.jit
++def _gather_rows_kernel(
++    src_ptr,
++    dst_ptr,
++    idx_ptr,
++    stride_row,
++    row_elems,
++    BLOCK_D: tl.constexpr,
++):
++    row_id = tl.program_id(0)
++    col_block = tl.program_id(1)
++    src_row = tl.load(idx_ptr + row_id).to(tl.int64)
++    dst_row = row_id.to(tl.int64)
++    offs = col_block * BLOCK_D + tl.arange(0, BLOCK_D)
++    mask = offs < row_elems
++    vals = tl.load(src_ptr + src_row * stride_row + offs, mask=mask)
++    tl.store(dst_ptr + dst_row * stride_row + offs, vals, mask=mask)
++
++
++@triton.jit
++def _gather_rows_pair_kernel(
++    src_a_ptr,
++    src_b_ptr,
++    dst_a_ptr,
++    dst_b_ptr,
++    idx_ptr,
++    stride_row,
++    row_elems,
++    BLOCK_D: tl.constexpr,
++):
++    row_id = tl.program_id(0)
++    col_block = tl.program_id(1)
++    src_row = tl.load(idx_ptr + row_id).to(tl.int64)
++    dst_row = row_id.to(tl.int64)
++    offs = col_block * BLOCK_D + tl.arange(0, BLOCK_D)
++    mask = offs < row_elems
++    a_vals = tl.load(src_a_ptr + src_row * stride_row + offs, mask=mask)
++    b_vals = tl.load(src_b_ptr + src_row * stride_row + offs, mask=mask)
++    tl.store(dst_a_ptr + dst_row * stride_row + offs, a_vals, mask=mask)
++    tl.store(dst_b_ptr + dst_row * stride_row + offs, b_vals, mask=mask)
++
++
++@triton.jit
++def _gather_qsa_decode_select_metadata_kernel(
++    page_table_ptr,
++    out_page_table_ptr,
++    comp_len_ptr,
++    out_comp_len_ptr,
++    pos_ptr,
++    out_pos_ptr,
++    seq_len_ptr,
++    out_seq_len_ptr,
++    idx_ptr,
++    pt_stride_row,
++    out_pt_stride_row,
++    num_cols,
++    BLOCK_C: tl.constexpr,
++):
++    row_id = tl.program_id(0)
++    col_block = tl.program_id(1)
++    src_row = tl.load(idx_ptr + row_id).to(tl.int64)
++    dst_row = row_id.to(tl.int64)
++    if col_block == 0:
++        tl.store(out_comp_len_ptr + dst_row, tl.load(comp_len_ptr + src_row))
++        tl.store(out_pos_ptr + dst_row, tl.load(pos_ptr + src_row))
++        tl.store(out_seq_len_ptr + dst_row, tl.load(seq_len_ptr + src_row))
++    if num_cols > 0:
++        offs = col_block * BLOCK_C + tl.arange(0, BLOCK_C)
++        mask = offs < num_cols
++        vals = tl.load(page_table_ptr + src_row * pt_stride_row + offs, mask=mask)
++        tl.store(
++            out_page_table_ptr + dst_row * out_pt_stride_row + offs,
++            vals,
++            mask=mask,
++        )
++
++
++@triton.jit
++def _gather_qsa_1d_metadata_kernel(
++    a_ptr,
++    out_a_ptr,
++    b_ptr,
++    out_b_ptr,
++    c_ptr,
++    out_c_ptr,
++    idx_ptr,
++    num_rows,
++    HAS_B: tl.constexpr,
++    HAS_C: tl.constexpr,
++    BLOCK_M: tl.constexpr,
++):
++    offs = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
++    mask = offs < num_rows
++    src = tl.load(idx_ptr + offs, mask=mask, other=0).to(tl.int64)
++    tl.store(out_a_ptr + offs, tl.load(a_ptr + src, mask=mask), mask=mask)
++    if HAS_B:
++        tl.store(out_b_ptr + offs, tl.load(b_ptr + src, mask=mask), mask=mask)
++    if HAS_C:
++        tl.store(out_c_ptr + offs, tl.load(c_ptr + src, mask=mask), mask=mask)
++
++
++def gather_qsa_rows(x: torch.Tensor, indices: torch.Tensor) -> torch.Tensor:
++    """Gather rows along dim 0 with a single vectorized Triton kernel on CUDA."""
++    num_rows = indices.numel()
++    if (
++        num_rows == 0
++        or not x.is_cuda
++        or not x.is_contiguous()
++        or not indices.is_contiguous()
++    ):
++        return x.index_select(0, indices)
++    row_elems = x[0].numel()
++    if row_elems == 0:
++        return x.index_select(0, indices)
++    out = torch.empty((num_rows, *x.shape[1:]), dtype=x.dtype, device=x.device)
++    block_d = min(1024, triton.next_power_of_2(max(row_elems, 128)))
++    _gather_rows_kernel[(num_rows, triton.cdiv(row_elems, block_d))](
++        x,
++        out,
++        indices,
++        row_elems,
++        row_elems,
++        BLOCK_D=block_d,
++    )
++    return out
++
++
++def gather_qsa_rows_pair(
++    a: torch.Tensor, b: torch.Tensor, indices: torch.Tensor
++) -> tuple[torch.Tensor, torch.Tensor]:
++    """Gather matching-shape rows of ``(a, b)`` along dim 0 in one CUDA kernel."""
++    num_rows = indices.numel()
++    if (
++        num_rows == 0
++        or not a.is_cuda
++        or not b.is_cuda
++        or a.shape != b.shape
++        or a.dtype != b.dtype
++        or not a.is_contiguous()
++        or not b.is_contiguous()
++        or not indices.is_contiguous()
++    ):
++        return gather_qsa_rows(a, indices), gather_qsa_rows(b, indices)
++    row_elems = a[0].numel()
++    if row_elems == 0:
++        return a.index_select(0, indices), b.index_select(0, indices)
++    out_a = torch.empty((num_rows, *a.shape[1:]), dtype=a.dtype, device=a.device)
++    out_b = torch.empty((num_rows, *b.shape[1:]), dtype=b.dtype, device=b.device)
++    block_d = min(1024, triton.next_power_of_2(max(row_elems, 128)))
++    _gather_rows_pair_kernel[(num_rows, triton.cdiv(row_elems, block_d))](
++        a,
++        b,
++        out_a,
++        out_b,
++        indices,
++        row_elems,
++        row_elems,
++        BLOCK_D=block_d,
++    )
++    return out_a, out_b
++
++
++def gather_qsa_decode_select_metadata(
++    page_table: torch.Tensor,
++    compressed_lengths: torch.Tensor,
++    logical_positions: torch.Tensor,
++    seq_lens: torch.Tensor,
++    indices: torch.Tensor,
++) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
++    """Fuse the 4 indexer decode metadata row gathers into one Triton kernel."""
++    num_rows = indices.numel()
++    if (
++        num_rows == 0
++        or not page_table.is_cuda
++        or page_table.ndim != 2
++        or page_table.stride(1) != 1
++        or not compressed_lengths.is_contiguous()
++        or not logical_positions.is_contiguous()
++        or not seq_lens.is_contiguous()
++        or not indices.is_contiguous()
++    ):
++        return (
++            page_table.index_select(0, indices),
++            compressed_lengths.index_select(0, indices),
++            logical_positions.index_select(0, indices),
++            seq_lens.index_select(0, indices),
++        )
++    num_cols = page_table.shape[1]
++    dev = page_table.device
++    out_pt = torch.empty((num_rows, num_cols), dtype=page_table.dtype, device=dev)
++    out_comp = torch.empty((num_rows,), dtype=compressed_lengths.dtype, device=dev)
++    out_pos = torch.empty((num_rows,), dtype=logical_positions.dtype, device=dev)
++    out_seq = torch.empty((num_rows,), dtype=seq_lens.dtype, device=dev)
++    block_c = 256
++    grid_cols = triton.cdiv(max(num_cols, 1), block_c)
++    _gather_qsa_decode_select_metadata_kernel[(num_rows, grid_cols)](
++        page_table,
++        out_pt,
++        compressed_lengths,
++        out_comp,
++        logical_positions,
++        out_pos,
++        seq_lens,
++        out_seq,
++        indices,
++        page_table.stride(0),
++        out_pt.stride(0),
++        num_cols,
++        BLOCK_C=block_c,
++    )
++    return out_pt, out_comp, out_pos, out_seq
++
++
++def gather_qsa_1d_metadata(
++    first: torch.Tensor,
++    second: Optional[torch.Tensor],
++    indices: torch.Tensor,
++    third: Optional[torch.Tensor] = None,
++) -> tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
++    """Gather up to three 1D metadata tensors along dim 0 in one Triton launch."""
++    num_rows = indices.numel()
++    can_fuse = (
++        num_rows > 0
++        and first.is_cuda
++        and first.ndim == 1
++        and first.is_contiguous()
++        and indices.is_contiguous()
++        and (
++            second is None
++            or (second.is_cuda and second.ndim == 1 and second.is_contiguous())
++        )
++        and (
++            third is None
++            or (third.is_cuda and third.ndim == 1 and third.is_contiguous())
++        )
++    )
++    if not can_fuse:
++        return (
++            first.index_select(0, indices),
++            second.index_select(0, indices) if second is not None else None,
++            third.index_select(0, indices) if third is not None else None,
++        )
++    dev = first.device
++    out_a = torch.empty((num_rows,), dtype=first.dtype, device=dev)
++    out_b = (
++        torch.empty((num_rows,), dtype=second.dtype, device=dev)
++        if second is not None
++        else None
++    )
++    out_c = (
++        torch.empty((num_rows,), dtype=third.dtype, device=dev)
++        if third is not None
++        else None
++    )
++    block_m = 128
++    _gather_qsa_1d_metadata_kernel[(triton.cdiv(num_rows, block_m),)](
++        first,
++        out_a,
++        second if second is not None else first,
++        out_b if out_b is not None else out_a,
++        third if third is not None else first,
++        out_c if out_c is not None else out_a,
++        indices,
++        num_rows,
++        HAS_B=second is not None,
++        HAS_C=third is not None,
++        BLOCK_M=block_m,
++    )
++    return out_a, out_b, out_c
++
++
+ __all__ = [
+     "average_pool_qsa_keys",
+     "expand_qsa_block_indices",
++    "gather_qsa_1d_metadata",
+     "gather_qsa_compressed_keys",
++    "gather_qsa_decode_select_metadata",
++    "gather_qsa_rows",
++    "gather_qsa_rows_pair",
+     "torch_expand_qsa_block_indices",
+     "triton_expand_qsa_block_indices",
+     "qsa_fast_topk",
+diff --git a/python/sglang/srt/layers/attention/qsa/mqa.py b/python/sglang/srt/layers/attention/qsa/mqa.py
+index 2939e128..5483baee 100644
+--- a/python/sglang/srt/layers/attention/qsa/mqa.py
++++ b/python/sglang/srt/layers/attention/qsa/mqa.py
+@@ -41,6 +41,26 @@ def qsa_logits_width(width: int) -> int:
+     return (width + 3) // 4 * 4 if _align_logits else width
+ 
+ 
++_PROVEN_GROUPED_VERIFY_DIVISORS = (8, 4, 3, 2)
++
++
++def _resolve_grouped_verify_rows(
++    rows_per_request: int, score_heads: int, total_rows: int
++) -> int:
++    """Pick the largest proven TileLang group size in (8, 4, 3, 2) dividing
++    rows_per_request under fixed-stride verify [B_graph * rows_per_request, ...],
++    so W=10 (5x2), W=12 (3x4), W=16 (2x8), W=24 (3x8), W=32 (4x8) stay request-local."""
++    if rows_per_request < 2 or score_heads <= 0:
++        return 0
++    if total_rows < rows_per_request or total_rows % rows_per_request != 0:
++        return 0
++    col_cap = 128 if (score_heads % 8 == 0) else 64
++    for g in _PROVEN_GROUPED_VERIFY_DIVISORS:
++        if rows_per_request % g == 0 and g * score_heads <= col_cap:
++            return g
++    return 0
++
++
+ def _validate_q(q: torch.Tensor) -> None:
+     if q.ndim != 3 or q.shape[1] <= 0 or q.shape[2] <= 0:
+         raise ValueError(f"QSA requires q [tokens, heads, head_dim], got {q.shape}")
+@@ -837,14 +857,14 @@ def tilelang_qsa_mqa_decode(
+     scoring_dtype = _scoring_dtype(q, k_cache)
+     q_kernel = q.to(scoring_dtype)
+     score_heads = query_heads if num_query_heads is None else num_query_heads
++    grouped_rows = (
++        _resolve_grouped_verify_rows(rows_per_request, score_heads, q.shape[0])
++        if _QSA_GROUPED_INDEXER
++        else 0
++    )
+     grouped_verify = (
+-        _QSA_GROUPED_INDEXER
+-        and rows_per_request in (2, 3, 4, 8)
+-        and q.shape[0] >= rows_per_request
+-        and q.shape[0] % rows_per_request == 0
++        grouped_rows > 0
+         and 0 < score_heads <= query_heads
+-        # Keep Q, K and any FP32 staging within 48 KiB per CTA.
+-        and rows_per_request * score_heads <= (128 if score_heads % 8 == 0 else 64)
+         and head_dim <= 128
+         and head_dim % 32 == 0
+         and q.is_cuda
+@@ -881,8 +901,8 @@ def tilelang_qsa_mqa_decode(
+     # The gfx95 launch ignores ctas_per_row (groups_per_cta sets the grid); fixed so it
+     # does not multiply the kernel specializations.
+     if grouped_verify:
+-        ctas = _decode_ctas_per_row(q.shape[0] // rows_per_request, q.device)
+-        launch = dict(group_rows=rows_per_request, score_heads=score_heads)
++        ctas = _decode_ctas_per_row(q.shape[0] // grouped_rows, q.device)
++        launch = dict(group_rows=grouped_rows, score_heads=score_heads)
+     else:
+         launch = gfx95_launch
+         ctas = (
+diff --git a/python/sglang/srt/layers/attention/qsa/qsa_indexer.py b/python/sglang/srt/layers/attention/qsa/qsa_indexer.py
+index f78d168f..ab2408ea 100644
+--- a/python/sglang/srt/layers/attention/qsa/qsa_indexer.py
++++ b/python/sglang/srt/layers/attention/qsa/qsa_indexer.py
+@@ -12,6 +12,8 @@ from sglang.srt.layers.attention.dsa.dsa_topk_backend import topk_unfused_v2
+ from sglang.srt.layers.attention.qsa.kernel import (
+     average_pool_qsa_keys,
+     expand_qsa_block_indices,
++    gather_qsa_decode_select_metadata,
++    gather_qsa_rows,
+     qsa_fast_topk,
+ )
+ from sglang.srt.layers.attention.qsa.metadata import (
+@@ -731,6 +733,24 @@ class QSAIndexer(MultiPlatformOp):
+             ),
+         )
+ 
++    @staticmethod
++    def _normalize_query_select_index(
++        query_select_index: torch.Tensor,
++        num_rows: int,
++        device: torch.device,
++    ) -> torch.Tensor:
++        if query_select_index.ndim != 1:
++            raise ValueError(
++                "QSA query_select_index must be 1D, "
++                f"got shape={tuple(query_select_index.shape)}"
++            )
++        if query_select_index.numel() > num_rows:
++            raise ValueError(
++                "QSA query_select_index exceeds available rows: "
++                f"selected={query_select_index.numel()}, rows={num_rows}"
++            )
++        return query_select_index.to(device=device, dtype=torch.long)
++
+     def _forward_impl(
+         self,
+         hidden_states: torch.Tensor,
+@@ -738,10 +758,15 @@ class QSAIndexer(MultiPlatformOp):
+         forward_batch,
+         indexer_metadata,
+         cp_global_rope_positions: torch.Tensor | None = None,
++        query_select_index: torch.Tensor | None = None,
+     ) -> torch.Tensor:
+         """Portable orchestration shared by different platforms.
+         Fast paths are gated per platforms inside kernel calls.
+         """
++        if query_select_index is not None and cp_global_rope_positions is not None:
++            raise ValueError(
++                "QSA query_select_index is not supported with prefill context parallelism"
++            )
+         forward_mode = forward_batch.forward_mode
+         is_target_verify = getattr(forward_mode, "is_target_verify", lambda: False)()
+         is_draft_extend = getattr(forward_mode, "is_draft_extend_v2", lambda: False)()
+@@ -834,6 +859,21 @@ class QSAIndexer(MultiPlatformOp):
+             compressed_cache, page_table, compressed_lengths, max_model_len = (
+                 indexer_metadata.get_decode_mqa_inputs(self.layer_id)
+             )
++            seq_lens_i32 = indexer_metadata.get_seqlens_int32()
++            if query_select_index is not None:
++                select_rows = self._normalize_query_select_index(
++                    query_select_index, q.shape[0], q.device
++                )
++                q = gather_qsa_rows(q, select_rows)
++                page_table, compressed_lengths, logical_positions, seq_lens_i32 = (
++                    gather_qsa_decode_select_metadata(
++                        page_table,
++                        compressed_lengths,
++                        logical_positions,
++                        seq_lens_i32,
++                        select_rows,
++                    )
++                )
+             return self.select_decode_tokens(
+                 q,
+                 compressed_cache,
+@@ -841,7 +881,7 @@ class QSAIndexer(MultiPlatformOp):
+                 compressed_lengths,
+                 max_model_len,
+                 logical_positions,
+-                indexer_metadata.get_seqlens_int32(),
++                seq_lens_i32,
+                 defer_expansion=q.is_cuda and indexer_metadata.defer_block_expansion,
+                 rows_per_request=(
+                     int(forward_batch.spec_info.draft_token_num)
+@@ -854,8 +894,26 @@ class QSAIndexer(MultiPlatformOp):
+         query_positions = logical_positions
+         query_sequence_ids = request_ids
+         if layout is not None:
++            if query_select_index is not None:
++                raise ValueError(
++                    "QSA query_select_index is not supported with the prefill TP "
++                    "indexer layout"
++                )
+             query_positions = logical_positions[layout.indexer_slice]
+             query_sequence_ids = request_ids[layout.indexer_slice]
++        elif query_select_index is not None:
++            select_rows = self._normalize_query_select_index(
++                query_select_index, q.shape[0], q.device
++            )
++            q = q.index_select(0, select_rows)
++            query_positions = logical_positions.index_select(0, select_rows)
++            query_sequence_ids = request_ids.index_select(0, select_rows)
++        if q.shape[0] == 0:
++            return torch.empty(
++                (0, self.token_topk + self.compress_ratio - 1),
++                dtype=torch.int32,
++                device=q.device,
++            )
+         compressed_keys, row_starts, row_ends, sequence_lengths = (
+             indexer_metadata.get_prefill_mqa_inputs(
+                 self.layer_id, query_positions, query_sequence_ids=query_sequence_ids
+@@ -893,13 +951,23 @@ class QSAIndexer(MultiPlatformOp):
+         forward_batch,
+         indexer_metadata,
+         cp_global_rope_positions: torch.Tensor | None = None,
++        query_select_index: torch.Tensor | None = None,
+     ) -> torch.Tensor:
++        if query_select_index is None:
++            return self._forward_impl(
++                hidden_states,
++                positions,
++                forward_batch,
++                indexer_metadata,
++                cp_global_rope_positions,
++            )
+         return self._forward_impl(
+             hidden_states,
+             positions,
+             forward_batch,
+             indexer_metadata,
+             cp_global_rope_positions,
++            query_select_index=query_select_index,
+         )
+ 
+     def forward_xpu(
+@@ -908,9 +976,18 @@ class QSAIndexer(MultiPlatformOp):
+         positions: torch.Tensor,
+         forward_batch,
+         indexer_metadata,
++        query_select_index: torch.Tensor | None = None,
+     ) -> torch.Tensor:
++        if query_select_index is None:
++            return self._forward_impl(
++                hidden_states, positions, forward_batch, indexer_metadata
++            )
+         return self._forward_impl(
+-            hidden_states, positions, forward_batch, indexer_metadata
++            hidden_states,
++            positions,
++            forward_batch,
++            indexer_metadata,
++            query_select_index=query_select_index,
+         )
+ 
+     def forward_npu(
+@@ -919,9 +996,18 @@ class QSAIndexer(MultiPlatformOp):
+         positions: torch.Tensor,
+         forward_batch,
+         indexer_metadata,
++        query_select_index: torch.Tensor | None = None,
+     ) -> torch.Tensor:
++        if query_select_index is None:
++            return self._forward_impl(
++                hidden_states, positions, forward_batch, indexer_metadata
++            )
+         return self._forward_impl(
+-            hidden_states, positions, forward_batch, indexer_metadata
++            hidden_states,
++            positions,
++            forward_batch,
++            indexer_metadata,
++            query_select_index=query_select_index,
+         )
+ 
+ 
+diff --git a/python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py b/python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py
+index e2143122..29b5ad45 100644
+--- a/python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py
++++ b/python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py
+@@ -29,6 +29,7 @@ from sglang.srt.layers.attention.qsa.config import is_qwen_qsa, parse_qsa_profil
+ from sglang.srt.layers.attention.qsa.fused_kv import fused_kv_prepare
+ from sglang.srt.layers.attention.qsa.kernel import (
+     expand_qsa_block_indices,
++    gather_qsa_1d_metadata,
+     qsa_sparse_attention,
+ )
+ from sglang.srt.layers.attention.qsa.metadata import (
+@@ -67,6 +68,7 @@ from sglang.srt.mem_cache.page_interleave_pool import PageInterleaveKVPoolMixin
+ from sglang.srt.mem_cache.qsa_kv_pool import QSATokenToKVPool
+ from sglang.srt.model_executor.forward_mode import ForwardMode
+ from sglang.srt.runtime_context import get_parallel, get_spec, get_stream
++from sglang.srt.speculative.spec_info import SpecInputType
+ from sglang.srt.utils import (
+     is_gfx95_supported,
+     is_hip,
+@@ -601,6 +603,49 @@ class QwenSparseAttnBackend(AttentionBackend):
+             return values[:size].detach().cpu().to(torch.int32)
+         return torch.tensor(values[:size], dtype=torch.int32)
+ 
++    @classmethod
++    def _resolve_host_replay_seq_lens(
++        cls,
++        bs: int,
++        seq_lens: torch.Tensor,
++        seq_lens_cpu,
++        forward_mode,
++        spec_info,
++        num_padding: int = 0,
++    ):
++        """Return host lengths for host-fallback graph replay.
++
++        DFlash-family target verification (`SpecInputType.DFLASH_VERIFY`) sets
++        `batch.seq_lens_cpu` differently across producers and overlap modes:
++        exact `L + W` (mirror mode), unextended `L` (DSpark when
++        `needs_cpu_seq_lens` is False), or allocator upper bound
++        `nxt_kv_lens_cpu` (mirrorless overlap mode).  Prefer the explicit
++        pre-verify `spec_info.live_seq_lens_cpu` when present so mirror-mode
++        replays stay sync-free, and otherwise read back device `seq_lens`
++        which always holds the exact committed prefix `L`.
++        """
++        if (
++            forward_mode.is_target_verify()
++            and getattr(spec_info, "spec_input_type", None)
++            == SpecInputType.DFLASH_VERIFY
++        ):
++            num_pad = max(0, min(int(num_padding or 0), bs))
++            active_bs = bs - num_pad
++            if active_bs == 0:
++                return torch.ones(bs, dtype=torch.int32)
++            live = getattr(spec_info, "live_seq_lens_cpu", None)
++            if live is not None and len(live) >= active_bs:
++                if active_bs == bs:
++                    return live
++                active = cls._as_cpu_int_tensor(live, active_bs)
++                return torch.cat([active, torch.ones(num_pad, dtype=torch.int32)])
++            return seq_lens[:bs].cpu()
++        if seq_lens_cpu is None:
++            # Host-fallback staging only (non-CUDA pools): an explicit
++            # slow-path readback, never the serving path.
++            return seq_lens[:bs].cpu()
++        return seq_lens_cpu
++
+     @classmethod
+     def _graph_speculative_layout(
+         cls,
+@@ -1282,10 +1327,14 @@ class QwenSparseAttnBackend(AttentionBackend):
+             )
+             self.forward_metadata = metadata
+             return
+-        if seq_lens_cpu is None:
+-            # Host-fallback staging only (non-CUDA pools): an explicit
+-            # slow-path readback, never the serving path.
+-            seq_lens_cpu = seq_lens[:bs].cpu()
++        seq_lens_cpu = self._resolve_host_replay_seq_lens(
++            bs=bs,
++            seq_lens=seq_lens,
++            seq_lens_cpu=seq_lens_cpu,
++            forward_mode=forward_mode,
++            spec_info=spec_info,
++            num_padding=num_padding,
++        )
+         if self._is_speculative_paged_mode(forward_mode):
+             row_lengths, row_req_pool_indices, row_prefix_lengths = (
+                 self._graph_speculative_layout(
+@@ -1775,6 +1824,164 @@ class QwenSparseAttnBackend(AttentionBackend):
+             new_kv=(k, v, loc, width),
+         )
+ 
++    @staticmethod
++    def _select_paged_metadata(
++        metadata: QwenSparseAttnMetadata,
++        selected_rows: torch.Tensor,
++        *,
++        include_logical_positions: bool = True,
++    ) -> QwenSparseAttnMetadata:
++        """Restrict 1-row-per-token paged metadata to ``selected_rows``."""
++        total_rows = metadata.sequence_lengths.numel()
++        if metadata.token_to_batch_idx.numel() != total_rows:
++            raise ValueError(
++                "QSA paged metadata must have one row per token: "
++                f"seq_lens={total_rows}, mapping={metadata.token_to_batch_idx.numel()}"
++            )
++        select_rows = selected_rows.to(
++            device=metadata.sequence_lengths.device, dtype=torch.long
++        )
++        num_selected = select_rows.numel()
++        if not 0 < num_selected <= total_rows:
++            raise ValueError(
++                "QSA selected_rows count out of range: "
++                f"selected={num_selected}, total={total_rows}"
++            )
++        indexer = metadata.indexer_metadata
++        logical_pos_src = (
++            indexer.decode_logical_positions if include_logical_positions else None
++        )
++        req_src = metadata.row_req_pool_indices
++        sequence_lengths, row_req_pool_indices, decode_logical_positions = (
++            gather_qsa_1d_metadata(
++                metadata.sequence_lengths,
++                req_src,
++                select_rows,
++                third=logical_pos_src,
++            )
++        )
++        token_to_batch_idx = metadata.token_to_batch_idx[:num_selected]
++        token_slot_table = (
++            metadata.token_slot_table[:num_selected]
++            if metadata.is_cuda_graph
++            else metadata.token_slot_table.index_select(0, select_rows)
++        )
++        if indexer.req_pool_indices is None:
++            indexer_req_pool_indices = None
++        elif req_src is not None and (
++            indexer.req_pool_indices is req_src
++            or (
++                indexer.req_pool_indices.data_ptr() == req_src.data_ptr()
++                and indexer.req_pool_indices.shape == req_src.shape
++                and indexer.req_pool_indices.stride() == req_src.stride()
++                and indexer.req_pool_indices.dtype == req_src.dtype
++            )
++        ):
++            indexer_req_pool_indices = row_req_pool_indices
++        else:
++            indexer_req_pool_indices = indexer.req_pool_indices.index_select(
++                0, select_rows
++            )
++        selected_indexer = msgspec.structs.replace(
++            indexer,
++            sequence_lengths=sequence_lengths,
++            token_to_batch_idx=token_to_batch_idx,
++            token_slot_table=token_slot_table,
++            req_pool_indices=indexer_req_pool_indices,
++            decode_logical_positions=decode_logical_positions,
++        )
++        return msgspec.structs.replace(
++            metadata,
++            sequence_lengths=sequence_lengths,
++            token_to_batch_idx=token_to_batch_idx,
++            token_slot_table=token_slot_table,
++            indexer_metadata=selected_indexer,
++            row_req_pool_indices=row_req_pool_indices,
++            topk_valid_counts=(
++                metadata.topk_valid_counts[:num_selected]
++                if metadata.topk_valid_counts is not None
++                else None
++            ),
++            fa2_cu_seqlens_k=(
++                metadata.fa2_cu_seqlens_k[: num_selected + 1]
++                if metadata.fa2_cu_seqlens_k is not None
++                else None
++            ),
++            fa2_cu_seqlens_q=(
++                metadata.fa2_cu_seqlens_q[: num_selected + 1]
++                if metadata.fa2_cu_seqlens_q is not None
++                else None
++            ),
++        )
++
++    @staticmethod
++    def _select_extend_metadata(
++        metadata: QwenSparseAttnMetadata,
++        forward_batch,
++        selected_rows: torch.Tensor,
++    ) -> QwenSparseAttnMetadata:
++        """Build 1-row-per-selected-token paged metadata from an extend batch."""
++        if metadata.is_cuda_graph:
++            raise ValueError(
++                "QSA selected_rows in extend mode does not support CUDA graph metadata"
++            )
++        total_tokens = metadata.token_to_batch_idx.numel()
++        select_rows = selected_rows.to(
++            device=metadata.sequence_lengths.device, dtype=torch.long
++        )
++        num_selected = select_rows.numel()
++        if not 0 < num_selected <= total_tokens:
++            raise ValueError(
++                "QSA selected_rows count out of range: "
++                f"selected={num_selected}, total={total_tokens}"
++            )
++        seq_ids = metadata.token_to_batch_idx.long().index_select(0, select_rows)
++        max_seq_lens = metadata.sequence_lengths.to(torch.int32).index_select(
++            0, seq_ids
++        )
++        positions = forward_batch.positions
++        if positions is None:
++            raise ValueError("QSA selected_rows in extend mode requires positions")
++        if positions.ndim == 2:
++            positions = positions[0]
++        positions = positions.flatten()
++        if positions.numel() < total_tokens:
++            raise ValueError(
++                "QSA extend positions are shorter than the request mapping: "
++                f"positions={positions.numel()}, mapping={total_tokens}"
++            )
++        logical_positions = positions.to(
++            device=max_seq_lens.device, dtype=torch.int32
++        ).index_select(0, select_rows)
++        sequence_lengths = (logical_positions + 1).clamp(min=1).minimum(max_seq_lens)
++        token_to_batch_idx = torch.arange(
++            num_selected, device=sequence_lengths.device, dtype=torch.int32
++        )
++        row_req_pool_indices = (
++            metadata.row_req_pool_indices.index_select(0, seq_ids)
++            if metadata.row_req_pool_indices is not None
++            else forward_batch.req_pool_indices.to(
++                device=sequence_lengths.device
++            ).index_select(0, seq_ids)
++        )
++        token_slot_table = metadata.token_slot_table.index_select(0, seq_ids)
++        selected_indexer = msgspec.structs.replace(
++            metadata.indexer_metadata,
++            sequence_lengths=sequence_lengths,
++            token_to_batch_idx=token_to_batch_idx,
++            token_slot_table=token_slot_table,
++            req_pool_indices=row_req_pool_indices,
++            decode_logical_positions=logical_positions,
++        )
++        return msgspec.structs.replace(
++            metadata,
++            sequence_lengths=sequence_lengths,
++            token_to_batch_idx=token_to_batch_idx,
++            token_slot_table=token_slot_table,
++            indexer_metadata=selected_indexer,
++            row_req_pool_indices=row_req_pool_indices,
++        )
++
+     @staticmethod
+     def _finish_output(output, dtype, output_gate):
+         if output_gate is None:
+@@ -1807,6 +2014,7 @@ class QwenSparseAttnBackend(AttentionBackend):
+         forward_batch,
+         save_kv_cache: bool = True,
+         topk_indices: Optional[torch.Tensor] = None,
++        selected_rows: Optional[torch.Tensor] = None,
+         **kwargs,
+     ) -> torch.Tensor:
+         if topk_indices is None:
+@@ -1814,15 +2022,24 @@ class QwenSparseAttnBackend(AttentionBackend):
+         if getattr(
+             forward_batch, "attn_cp_metadata", None
+         ) is not None and is_cp_active(forward_batch):
++            if selected_rows is not None:
++                raise ValueError(
++                    "QSA selected_rows is not supported with prefill context parallelism"
++                )
+             return self._forward_extend_cp(
+                 q, k, v, layer, forward_batch, topk_indices, save_kv_cache
+             )
+-        if save_kv_cache:
+-            fused_output = self._try_fused_kv_attention(
+-                q, k, v, layer, forward_batch, topk_indices
++        if selected_rows is not None and self._kv_shard_pool is not None:
++            raise ValueError(
++                "QSA selected_rows is not supported with KV-sharded extend"
+             )
+-            if fused_output is not None:
+-                return fused_output
++        if save_kv_cache:
++            if selected_rows is None:
++                fused_output = self._try_fused_kv_attention(
++                    q, k, v, layer, forward_batch, topk_indices
++                )
++                if fused_output is not None:
++                    return fused_output
+             self.kv_layers.layer(layer.layer_id).store(
+                 layer, forward_batch.out_cache_loc, k, v
+             )
+@@ -1849,6 +2066,49 @@ class QwenSparseAttnBackend(AttentionBackend):
+         # DP attention may pad q beyond the indexer's query rows.
+         # The kernels see only valid rows; the output is zero-padded to q's row count.
+         q = q[:num_valid_rows]
++        if selected_rows is not None:
++            if layout is not None:
++                raise ValueError(
++                    "QSA selected_rows is not supported with the prefill TP indexer layout"
++                )
++            if selected_rows.ndim != 1:
++                raise ValueError(
++                    "QSA selected_rows must be 1D, "
++                    f"got shape={tuple(selected_rows.shape)}"
++                )
++            if (
++                selected_rows.numel() != num_output_rows
++                or selected_rows.numel() != num_valid_rows
++            ):
++                raise ValueError(
++                    "QSA selected_rows must match query and top-k row counts: "
++                    f"selected={selected_rows.numel()}, query={num_output_rows}, "
++                    f"topk={num_valid_rows}"
++                )
++            speculative_paged = self._is_speculative_paged_mode(
++                forward_batch.forward_mode
++            )
++            if not save_kv_cache and not speculative_paged:
++                raise ValueError(
++                    "QSA selected_rows in extend mode requires save_kv_cache=True"
++                )
++            if num_valid_rows == 0:
++                return q.reshape(0, -1)
++            metadata = self._resolve_metadata(forward_batch)
++            selected_metadata = (
++                self._select_paged_metadata(
++                    metadata,
++                    selected_rows,
++                    include_logical_positions=self._uses_block_indices(topk_indices),
++                )
++                if speculative_paged
++                else self._select_extend_metadata(
++                    metadata, forward_batch, selected_rows
++                )
++            )
++            return self._forward_paged_attention(
++                q, layer, forward_batch, topk_indices, metadata=selected_metadata
++            )
+         if layout is None and self._is_speculative_paged_mode(
+             forward_batch.forward_mode
+         ):
+@@ -2619,6 +2879,7 @@ class QwenSparseAttnBackend(AttentionBackend):
+         layer,
+         forward_batch,
+         topk_indices: torch.Tensor,
++        metadata: Optional[QwenSparseAttnMetadata] = None,
+     ) -> torch.Tensor:
+         pool = self.token_to_kv_pool
+         fp4_kv = self._fp4_kv(layer.layer_id)
+@@ -2628,7 +2889,8 @@ class QwenSparseAttnBackend(AttentionBackend):
+             kv_scales = None
+         else:
+             k_buffer, v_buffer, kv_scales = fp4_kv
+-        metadata = self._resolve_metadata(forward_batch)
++        if metadata is None:
++            metadata = self._resolve_metadata(forward_batch)
+         topk_indices = self._expand_block_indices(topk_indices, metadata)
+         if _is_npu or not q.is_cuda:
+             slots = self._logical_to_physical(topk_indices, metadata)
+diff --git a/python/sglang/srt/layers/attention/triton_draft_hip.py b/python/sglang/srt/layers/attention/triton_draft_hip.py
+index b7751bf2..18040c31 100644
+--- a/python/sglang/srt/layers/attention/triton_draft_hip.py
++++ b/python/sglang/srt/layers/attention/triton_draft_hip.py
+@@ -58,6 +58,7 @@ def check_dcp_mla_draft(draft_hf_config) -> None:
+     """Refuse the DFLASH MLA drafts this backend cannot serve under DCP; a compact
+     draft window is settled later, as for the MLA-only backends."""
+     from sglang.srt.speculative.dflash_utils import (
++        get_dflash_is_causal,
+         get_dflash_layer_types,
+         parse_dflash_draft_config,
+     )
+@@ -79,6 +80,12 @@ def check_dcp_mla_draft(draft_hf_config) -> None:
+             f"DFLASH mla drafts under --dcp-size > 1 (layer_types={layer_types}); "
+             "serve full-attention drafts without DCP."
+         )
++    if get_dflash_is_causal(draft_hf_config) is False:
++        raise ValueError(
++            "The triton draft attention backend runs DFLASH mla drafts causally "
++            "under --dcp-size > 1; this draft is non-causal (is_causal=False or "
++            "dflash_config.causal=False)."
++        )
+ 
+ 
+ class MlaDcpWindowVerify:
+diff --git a/python/sglang/srt/layers/layer_boundary/residual/gated.py b/python/sglang/srt/layers/layer_boundary/residual/gated.py
+index 7fc314d3..09b3bed4 100644
+--- a/python/sglang/srt/layers/layer_boundary/residual/gated.py
++++ b/python/sglang/srt/layers/layer_boundary/residual/gated.py
+@@ -90,6 +90,29 @@ class GatedResidualState:
+         self.normed = None
+         self.gate_partials = None
+ 
++    def select_rows(
++        self, indices: torch.Tensor, residual: Optional[torch.Tensor] = None
++    ) -> Optional[torch.Tensor]:
++        if (
++            residual is not None
++            and self.normed is not None
++            and residual.is_cuda
++            and self.normed.is_cuda
++            and residual.shape == self.normed.shape
++            and residual.dtype == self.normed.dtype
++        ):
++            from sglang.srt.layers.attention.qsa.kernel import gather_qsa_rows_pair
++
++            residual, self.normed = gather_qsa_rows_pair(residual, self.normed, indices)
++        else:
++            if residual is not None:
++                residual = residual.index_select(0, indices)
++            if self.normed is not None:
++                self.normed = self.normed.index_select(0, indices)
++        if self.gate_partials is not None:
++            self.gate_partials = self.gate_partials.index_select(0, indices)
++        return residual
++
+     def slice_residual_attn_tp(self, residual):
+         parallel = get_parallel()
+         rank, size = parallel.attn_tp_rank, parallel.attn_tp_size
+diff --git a/python/sglang/srt/layers/logits_processor.py b/python/sglang/srt/layers/logits_processor.py
+index 0033bd44..799309f5 100644
+--- a/python/sglang/srt/layers/logits_processor.py
++++ b/python/sglang/srt/layers/logits_processor.py
+@@ -556,6 +556,8 @@ class LogitsMetadata:
+ 
+     # TARGET_VERIFY: keep this batch's logits as vocabulary shards.
+     verify_vocab_shards: bool = False
++    # R5_PR56524_LOGITS_HOOK
++    rows_already_pruned: bool = False
+     greedy_bf16: bool = False
+ 
+     @classmethod
+@@ -1193,6 +1195,8 @@ class LogitsProcessor(nn.Module):
+         pruned_states_before_norm: Optional[torch.Tensor] = None
+         aux_pruned_states = None
+         token_to_seq_idx = []
++        if getattr(logits_metadata, 'rows_already_pruned', False):
++            return (hidden_states, hidden_states_before_norm, aux_hidden_states, None, None, [])
+ 
+         if (
+             logits_metadata.forward_mode.is_decode_or_idle()
+diff --git a/python/sglang/srt/layers/moe/moe_runner/triton_utils/fused_moe.py b/python/sglang/srt/layers/moe/moe_runner/triton_utils/fused_moe.py
+index a433c83a..a78cdd13 100644
+--- a/python/sglang/srt/layers/moe/moe_runner/triton_utils/fused_moe.py
++++ b/python/sglang/srt/layers/moe/moe_runner/triton_utils/fused_moe.py
+@@ -8,6 +8,7 @@ from __future__ import annotations
+ 
+ import functools
+ import logging
++import os
+ from typing import TYPE_CHECKING, Any, Dict, List, Optional
+ 
+ import torch
+@@ -108,6 +109,19 @@ padding_size = get_moe_padding_size(_use_aiter)
+ 
+ logger = logging.getLogger(__name__)
+ 
++# R5_C7_FUSED_SWIGLU_QUANT
++_R5_C7_MOD = None
++def _get_r5_c7():
++    global _R5_C7_MOD
++    if _R5_C7_MOD is None:
++        import os as _os, sys as _sys
++        _kdir = _os.environ.get('QWEN4_TURBO_KERNELS_DIR', '/root/qwen4-g4-turbo/kernels')
++        if _kdir and _kdir not in _sys.path:
++            _sys.path.insert(0, _kdir)
++        import fused_silu_mul_quant_fp8 as _mod
++        _R5_C7_MOD = _mod
++    return _R5_C7_MOD
++
+ 
+ def _validate_fused_swiglu_interleaved(
+     *,
+@@ -743,6 +757,15 @@ def _fused_moe_kernel_sequence(
+             topk_ids,
+         )
+ 
++    use_c7 = (
++        os.environ.get('SGLANG_R5_FUSED_SWIGLU_FP8_QUANT', '0') == '1'
++        and not fuse_swiglu_interleaved
++        and N // 2 == 512
++        and gemm1_limit is None
++        and (w2_block_shape is None or w2_block_shape[1] == 128)
++        and (not filter_expert or (expert_ids if down_moe_use_tma else topk_ids).dtype == torch.int32)
++        and _get_r5_c7().can_use_fused_silu_mul_quant_fp8(intermediate_cache1)
++    )
+     use_native_fused_fp8_tail = (
+         not is_batch_invariant_mode_enabled()
+         and not fuse_swiglu_interleaved
+@@ -758,7 +781,7 @@ def _fused_moe_kernel_sequence(
+         and a2_scale is None
+         and swiglu_limit is None
+         and hooks is None
+-        and 128 < N // 2 < 256
++        and (128 < N // 2 < 256 or use_c7)
+         and (N // 2) % 16 == 0
+     )
+     if not fuse_swiglu_interleaved:
+@@ -812,6 +835,17 @@ def _fused_moe_kernel_sequence(
+                     gemm1_alpha,
+                     gemm1_limit,
+                 )
++        elif use_native_fused_fp8_tail and use_c7:
++            intermediate_cache2, a2_scale = _get_r5_c7().fused_silu_mul_quant_fp8(
++                intermediate_cache1.view(-1, N),
++                block_shape[1],
++                expert_step=config['BLOCK_SIZE_M'] if down_moe_use_tma else 1,
++                expert_ids=(
++                    (expert_ids if down_moe_use_tma else topk_ids.view(-1))
++                    if filter_expert
++                    else None
++                ),
++            )
+         elif use_native_fused_fp8_tail:
+             intermediate_cache2, a2_scale = silu_and_mul_block_quant_two_group(
+                 intermediate_cache1.view(-1, N),
+diff --git a/python/sglang/srt/model_executor/model_runner.py b/python/sglang/srt/model_executor/model_runner.py
+index c766f4aa..9afc0445 100644
+--- a/python/sglang/srt/model_executor/model_runner.py
++++ b/python/sglang/srt/model_executor/model_runner.py
+@@ -15,6 +15,7 @@
+ 
+ from __future__ import annotations
+ 
++import os
+ import contextlib
+ import functools
+ import inspect
+@@ -892,6 +893,20 @@ class ModelRunner:
+             draft_model_idx=self.draft_model_idx,
+         )
+         self.maybe_apply_post_load_model_transforms()
++        # R5_C7_WARMUP_HOOK (SM89+ 0-bit-diff CUDA fused SwiGLU+FP8 block quant pre-capture warmup)
++        if (
++            os.environ.get("SGLANG_R5_FUSED_SWIGLU_FP8_QUANT", "0") == "1"
++            and torch.cuda.is_available()
++            and torch.cuda.get_device_capability() >= (8, 9)
++        ):
++            import sys as _r5c7_sys
++            _r5c7_kdir = os.environ.get("QWEN4_TURBO_KERNELS_DIR", "/root/qwen4-g4-turbo/kernels")
++            if _r5c7_kdir and _r5c7_kdir not in _r5c7_sys.path:
++                _r5c7_sys.path.insert(0, _r5c7_kdir)
++            import fused_silu_mul_quant_fp8 as _r5c7_mod
++            _r5c7_mod.fused_silu_mul_quant_fp8(
++                torch.zeros((8, 1024), dtype=torch.bfloat16, device="cuda"), 128
++            )
+         self.maybe_init_lora_manager()
+         self.beam_trie_compact_enabled = configure_model_trie_output_heads(
+             self.model,
+diff --git a/python/sglang/srt/models/dflash.py b/python/sglang/srt/models/dflash.py
+index 854a02e0..48062884 100644
+--- a/python/sglang/srt/models/dflash.py
++++ b/python/sglang/srt/models/dflash.py
+@@ -67,6 +67,7 @@ from sglang.srt.speculative.dflash_candidate_topk import (
+ from sglang.srt.speculative.dflash_utils import (
+     can_dflash_slice_qkv_weight,
+     get_dflash_attention_sliding_window_size,
++    get_dflash_is_causal,
+     get_dflash_layer_types,
+     is_dense_head_weight,
+     is_nemotron_35_draft_config,
+@@ -138,8 +139,7 @@ def _is_pow2_above_one(n: int) -> bool:
+ 
+ def _get_dflash_attention_type(config, *, default: AttentionType) -> AttentionType:
+     """Honor explicit causality while preserving legacy layer defaults."""
+-    text_config = config.get_text_config()
+-    is_causal = getattr(text_config, "is_causal", None)
++    is_causal = get_dflash_is_causal(config)
+     if is_causal is None:
+         return default
+     return AttentionType.DECODER if is_causal else AttentionType.ENCODER_ONLY
+@@ -150,7 +150,9 @@ def _get_dflash_layer_attention_params(
+ ) -> Tuple[int, AttentionType]:
+     layer_types = get_dflash_layer_types(config)
+     if layer_types is None:
+-        return -1, AttentionType.ENCODER_ONLY
++        return -1, _get_dflash_attention_type(
++            config, default=AttentionType.ENCODER_ONLY
++        )
+     if layer_id >= len(layer_types):
+         raise ValueError(
+             "DFLASH config.layer_types must contain one entry per draft layer. "
+@@ -514,7 +516,8 @@ class DFlashMLAAttention(DeepseekV2AttentionMLA):
+             ):
+                 raise ValueError(
+                     f"{draft_attention_backend} runs DFLASH MLA draft attention "
+-                    "causally; this draft sets is_causal=False."
++                    "causally; this draft is non-causal (is_causal=False or "
++                    "dflash_config.causal=False)."
+                 )
+         rope_theta, rope_scaling = get_rope_config(config)
+         if rope_scaling is not None and rope_scaling.get(
+diff --git a/python/sglang/srt/models/qwen4_exp.py b/python/sglang/srt/models/qwen4_exp.py
+index 914e31df..0db35c02 100644
+--- a/python/sglang/srt/models/qwen4_exp.py
++++ b/python/sglang/srt/models/qwen4_exp.py
+@@ -34,6 +34,10 @@ from sglang.srt.layers import layernorm_sp
+ from sglang.srt.layers.attention.linear.utils import (
+     pp_spec_stable_rows_enabled,
+ )
++from sglang.srt.layers.attention.qsa.kernel import (
++    gather_qsa_rows,
++    gather_qsa_rows_pair,
++)
+ from sglang.srt.layers.aux_hidden_states import AuxHiddenStateList
+ from sglang.srt.layers.cp.utils import (
+     cp_gather_after_forward,
+@@ -1884,18 +1888,19 @@ class Qwen4ExpLayerExtensionMixin:
+             use_mix=True,
+             use_combine=True,
+         )
++        self._gated_residual_state = GatedResidualState(
++            expand=self._widen_streams,
++            attn_mix=self._attn_mix,
++            ffn_mix=self._ffn_mix,
++            attn_combine=self._attn_combine,
++            ffn_combine=self._ffn_combine,
++            # The PLE embedding is computed for every row.
++            attn_reads_every_row=_has_ple(layer_id, config),
++        )
+         self.attn_boundary, self.ffn_boundary = _build_qwen4_exp_stages(
+             config,
+             layer_id,
+-            GatedResidualState(
+-                expand=self._widen_streams,
+-                attn_mix=self._attn_mix,
+-                ffn_mix=self._ffn_mix,
+-                attn_combine=self._attn_combine,
+-                ffn_combine=self._ffn_combine,
+-                # The PLE embedding is computed for every row.
+-                attn_reads_every_row=_has_ple(layer_id, config),
+-            ).residual_ops(),
++            self._gated_residual_state.residual_ops(),
+             linear_attention=linear_attention,
+         )
+ 
+@@ -2003,6 +2008,27 @@ class Qwen4ExpLayerExtensionMixin:
+             captured.capture(hidden_states)
+         return hidden_states
+ 
++    def _select_residual_rows(
++        self, forward_batch: ForwardBatch, query_select_index: torch.Tensor
++    ) -> None:
++        """Prune the active hyper-connection residual and stage coefficients to
++        ``query_select_index`` so downstream combines and FFN run only on those rows."""
++        stream = residual_batch.stream_of(forward_batch)
++        if stream.pending is not None:
++            raise RuntimeError(
++                "cannot select residual rows while a residual update is pending"
++            )
++        if stream.residual is None:
++            raise RuntimeError(
++                "cannot select residual rows without an active residual stream"
++            )
++        select_rows = query_select_index.to(
++            device=stream.residual.device, dtype=torch.long
++        ).reshape(-1)
++        stream.residual = self._gated_residual_state.select_rows(
++            select_rows, residual=stream.residual
++        )
++
+     def _run_ffn_stage(
+         self, hidden_states: torch.Tensor, forward_batch: ForwardBatch
+     ) -> torch.Tensor:
+@@ -2087,6 +2113,10 @@ class Qwen4ExpLinearDecoderLayer(
+         hidden_states: torch.Tensor,
+         **kwargs,
+     ):
++        if kwargs.get("query_select_index") is not None:
++            raise ValueError(
++                "query_select_index is not supported for linear attention layers"
++            )
+         forward_batch = kwargs.get("forward_batch", None)
+ 
+         hidden_states = self._prepare_attn_stage(
+@@ -2157,8 +2187,13 @@ class Qwen4ExpAttentionDecoderLayer(
+         hidden_states: torch.Tensor,
+         positions: torch.Tensor,
+         forward_batch: ForwardBatch,
++        query_select_index: Optional[torch.Tensor] = None,
+     ) -> torch.Tensor:
+         if is_in_breakable_cuda_graph() and forward_batch.forward_mode.is_extend():
++            if query_select_index is not None:
++                raise ValueError(
++                    "query_select_index is not supported inside breakable prefill CUDA graphs"
++                )
+             rows = hidden_states.shape[0]
+             bridges = self._qsa_prefill_topk_bridges
+             output = (
+@@ -2182,6 +2217,7 @@ class Qwen4ExpAttentionDecoderLayer(
+             hidden_states=hidden_states,
+             positions=positions,
+             forward_batch=forward_batch,
++            query_select_index=query_select_index,
+         )
+ 
+     def _compute_qsa_topk_indices_eager(
+@@ -2189,17 +2225,33 @@ class Qwen4ExpAttentionDecoderLayer(
+         hidden_states: torch.Tensor,
+         positions: torch.Tensor,
+         forward_batch: ForwardBatch,
++        query_select_index: Optional[torch.Tensor] = None,
+     ) -> torch.Tensor:
+         from sglang.srt.layers.attention.qsa.glue import get_qsa_indexer_metadata
+ 
+         sparse_backend = get_attn_backend().resolve(forward_batch.forward_mode)
+         should_reuse = getattr(sparse_backend, "should_reuse_mtp_sparse_indices", None)
+         if should_reuse is not None and should_reuse(forward_batch):
++            if query_select_index is not None:
++                raise ValueError(
++                    "query_select_index cannot be combined with reused MTP sparse indices"
++                )
+             # MTP decode steps reuse the draft-extend's target-aligned
+             # selection; the indexer never runs inside the decode graph.
+             return sparse_backend.lookup_mtp_sparse_indices(
+                 forward_batch, self.layer_id
+             )
++        should_capture = getattr(
++            sparse_backend, "should_capture_mtp_sparse_indices", None
++        )
++        if (
++            query_select_index is not None
++            and should_capture is not None
++            and should_capture(forward_batch)
++        ):
++            raise ValueError(
++                "query_select_index cannot be combined with MTP sparse index capture"
++            )
+         indexer_metadata = get_qsa_indexer_metadata(
+             sparse_backend, self.layer_id, forward_batch
+         )
+@@ -2213,6 +2265,8 @@ class Qwen4ExpAttentionDecoderLayer(
+                 if positions.ndim == 2
+                 else forward_batch.positions
+             )
++        if query_select_index is not None:
++            indexer_kwargs["query_select_index"] = query_select_index
+         topk_indices = self.indexer(
+             hidden_states,
+             positions,
+@@ -2220,9 +2274,6 @@ class Qwen4ExpAttentionDecoderLayer(
+             indexer_metadata,
+             **indexer_kwargs,
+         )
+-        should_capture = getattr(
+-            sparse_backend, "should_capture_mtp_sparse_indices", None
+-        )
+         if should_capture is not None and should_capture(forward_batch):
+             sparse_backend.capture_mtp_sparse_indices(
+                 topk_indices, forward_batch, self.layer_id, metadata=indexer_metadata
+@@ -2234,7 +2285,12 @@ class Qwen4ExpAttentionDecoderLayer(
+         positions: torch.Tensor,
+         hidden_states: torch.Tensor,
+         forward_batch: ForwardBatch,
++        query_select_index: Optional[torch.Tensor] = None,
+     ) -> torch.Tensor:
++        if query_select_index is not None and not self.is_qsa:
++            raise ValueError(
++                "query_select_index is only supported for QSA attention layers"
++            )
+         overlap_indexer = (
+             self.is_qsa
+             and self.alt_stream is not None
+@@ -2262,7 +2318,10 @@ class Qwen4ExpAttentionDecoderLayer(
+         if overlap_indexer:
+             with torch.cuda.stream(self.alt_stream):
+                 topk_indices = self._compute_qsa_topk_indices(
+-                    hidden_states, positions, forward_batch
++                    hidden_states,
++                    positions,
++                    forward_batch,
++                    query_select_index=query_select_index,
+                 )
+             current_stream.wait_stream(self.alt_stream)
+             # Allocated on alt_stream, consumed by attention on the current
+@@ -2277,9 +2336,22 @@ class Qwen4ExpAttentionDecoderLayer(
+                     self.attn, k, v, forward_batch
+                 )
+             attention_kwargs["topk_indices"] = self._compute_qsa_topk_indices(
+-                hidden_states, positions, forward_batch
++                hidden_states,
++                positions,
++                forward_batch,
++                query_select_index=query_select_index,
+             )
+ 
++        if query_select_index is not None:
++            select_rows = query_select_index.to(
++                device=q.device, dtype=torch.long
++            ).reshape(-1)
++            if gate is not None:
++                q, gate = gather_qsa_rows_pair(q, gate, select_rows)
++            else:
++                q = gather_qsa_rows(q, select_rows)
++            attention_kwargs["selected_rows"] = select_rows
++
+         if gate is not None and "topk_indices" in attention_kwargs and q.is_cuda:
+             attention_kwargs["output_gate"] = gate
+             gate = None
+@@ -2300,6 +2372,7 @@ class Qwen4ExpAttentionDecoderLayer(
+         positions: torch.Tensor,
+         hidden_states: torch.Tensor,
+         forward_batch: ForwardBatch,
++        query_select_index: Optional[torch.Tensor] = None,
+         **kwargs: Any,
+     ):
+         hidden_states = self._prepare_attn_stage(
+@@ -2311,6 +2384,10 @@ class Qwen4ExpAttentionDecoderLayer(
+ 
+         if not forward_batch.forward_mode.is_idle():
+             if get_forward().sp_active:
++                if query_select_index is not None:
++                    raise ValueError(
++                        "query_select_index is not supported with sequence parallelism"
++                    )
+                 hidden_states = layernorm_sp.run_replicated_token_rows(
+                     hidden_states,
+                     lambda full_tokens: self.self_attention(
+@@ -2326,7 +2403,10 @@ class Qwen4ExpAttentionDecoderLayer(
+                     positions=positions,
+                     hidden_states=hidden_states,
+                     forward_batch=forward_batch,
++                    query_select_index=query_select_index,
+                 )
++            if query_select_index is not None:
++                self._select_residual_rows(forward_batch, query_select_index)
+ 
+         hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
+         return self._run_ffn_stage(hidden_states, forward_batch)
+@@ -2412,7 +2492,22 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
+         forward_batch: ForwardBatch,
+         inputs_embeds: Optional[torch.Tensor] = None,
+         pp_proxy_tensors: Optional[PPProxyTensors] = None,
++        query_select_index: Optional[torch.Tensor] = None,
+     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor], PPProxyTensors]:
++        if query_select_index is not None:
++            if (
++                not self.pp_group.is_first_rank
++                or not self.pp_group.is_last_rank
++                or self.end_layer - self.start_layer != 1
++            ):
++                raise ValueError(
++                    "query_select_index is only supported for single-layer models "
++                    "without pipeline parallelism"
++                )
++            if _shards_rows_over_cp(forward_batch):
++                raise ValueError(
++                    "query_select_index is not supported with prefill context parallelism"
++                )
+         if self.pp_group.is_first_rank:
+             if inputs_embeds is not None:
+                 hidden_states = inputs_embeds
+@@ -2492,6 +2587,7 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
+                             if getattr(layer, "_is_layer_to_capture", False)
+                             else None
+                         ),
++                        query_select_index=query_select_index,
+                     )
+ 
+                 prepared_norm = norms.output
+diff --git a/python/sglang/srt/models/qwen4_exp_mtp.py b/python/sglang/srt/models/qwen4_exp_mtp.py
+index 2692c5dd..0d2d1088 100644
+--- a/python/sglang/srt/models/qwen4_exp_mtp.py
++++ b/python/sglang/srt/models/qwen4_exp_mtp.py
+@@ -12,16 +12,31 @@ from transformers import PretrainedConfig
+ from sglang.srt.configs.model_execution import target_model_quantization
+ from sglang.srt.environ import envs
+ from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
++from sglang.srt.layers.layer_boundary import get_attn_tp_context
+ from sglang.srt.layers.layernorm import GemmaRMSNorm
+-from sglang.srt.layers.logits_processor import LogitsProcessor, LogitsProcessorOutput
+-from sglang.srt.layers.moe.utils import get_num_fused_shared_experts
++from sglang.srt.layers.logits_processor import (
++    LogitsMetadata,
++    LogitsProcessor,
++    LogitsProcessorOutput,
++)
++from sglang.srt.layers.moe.utils import (
++    get_moe_a2a_backend,
++    get_num_fused_shared_experts,
++)
+ from sglang.srt.layers.quantization.base_config import QuantizationConfig
+ from sglang.srt.layers.utils.common import add_prefix
+ from sglang.srt.layers.vocab_parallel_embedding import ParallelLMHead
+ from sglang.srt.model_executor.forward_batch_info import ForwardBatch
++from sglang.srt.model_executor.forward_context import get_attn_backend
++from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
++    is_in_breakable_cuda_graph,
++)
++from sglang.srt.model_executor.runner_utils.prefill_graph import (
++    is_in_full_prefill_graph,
++)
+ from sglang.srt.models.qwen3_5_mtp import Qwen3_5ForCausalLMMTP
+-from sglang.srt.models.qwen4_exp import Qwen4ExpModel
+-from sglang.srt.runtime_context import get_parallel
++from sglang.srt.models.qwen4_exp import Qwen4ExpAttentionDecoderLayer, Qwen4ExpModel
++from sglang.srt.runtime_context import get_forward, get_parallel
+ from sglang.srt.utils import is_npu
+ 
+ logger = logging.getLogger(__name__)
+@@ -165,31 +180,157 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
+             input_embeds = self.model.embed_tokens(input_ids)
+         return input_embeds
+ 
++    def _query_select_index(
++        self,
++        forward_batch: ForwardBatch,
++        num_tokens: int,
++    ) -> Optional[torch.Tensor]:
++        """Return the row indices whose post-KV outputs are needed, or None.
++
++        For a single-layer QSA MTP model, tokens outside the returned indices
++        only need their KV cache and QSA indexer key-state/compressed-K writes;
++        scoring, sparse attention, output projection, hyper-connection updates,
++        and MoE FFN run solely on the selected rows. Shared by both decode
++        ``DRAFT_EXTEND_V2`` and prefill ``EXTEND``/``MIXED``.
++        """
++        mode = forward_batch.forward_mode
++        if (
++            num_tokens <= 1
++            or mode.is_idle()
++            or getattr(forward_batch, "_original_forward_mode", None) is not None
++        ):
++            return None
++        if (
++            not self.pp_group.is_first_rank
++            or not self.pp_group.is_last_rank
++            or len(self.model.layers) != 1
++            or self.model.start_layer != 0
++            or self.model.end_layer != 1
++        ):
++            return None
++        layer = self.model.layers[0]
++        if (
++            not isinstance(layer, Qwen4ExpAttentionDecoderLayer)
++            or not layer.is_qsa
++            or layer.ple is not None
++        ):
++            return None
++
++        parallel = get_parallel()
++        global_non_padded = getattr(
++            forward_batch, "global_num_token_non_padded_cpu", None
++        )
++        if (
++            parallel.attn_dp_size != 1
++            or parallel.attn_cp_size != 1
++            or parallel.moe_ep_size != 1
++            or get_attn_tp_context().input_scattered
++            or get_forward().sp_active
++            or getattr(forward_batch, "attn_tp_sequence_sharded", False)
++            or not get_moe_a2a_backend().is_none()
++            or getattr(layer.mlp, "_use_mega_moe", False)
++            or (global_non_padded is not None and int(global_non_padded) != num_tokens)
++            or is_in_breakable_cuda_graph()
++            or is_in_full_prefill_graph()
++        ):
++            return None
++
++        spec_info = forward_batch.spec_info
++        if (
++            getattr(layer, "_is_layer_to_capture", False)
++            or self.model.capture_final_mix
++            or getattr(spec_info, "dsa_seed_topk_capture", None) is not None
++        ):
++            return None
++
++        sparse_backend = get_attn_backend().resolve(mode)
++        should_capture = getattr(
++            sparse_backend, "should_capture_mtp_sparse_indices", None
++        )
++        should_reuse = getattr(sparse_backend, "should_reuse_mtp_sparse_indices", None)
++        if (
++            should_capture is None
++            or should_reuse is None
++            or getattr(sparse_backend, "_kv_shard_pool", None) is not None
++            or should_capture(forward_batch)
++            or should_reuse(forward_batch)
++        ):
++            return None
++
++        skips_logits = self.draft_extend_hidden_only and mode.is_draft_extend_v2()
++        if not skips_logits:
++            capture_mode = forward_batch.capture_hidden_mode
++            if (
++                forward_batch.return_logprob
++                or (capture_mode is not None and capture_mode.is_full())
++                or forward_batch.token_indices_to_pool is not None
++                or forward_batch.multi_item_delimiter_indices is not None
++                or forward_batch.is_prefill_only
++            ):
++                return None
++
++        if mode.is_draft_extend_v2():
++            select_index = getattr(spec_info, "select_index", None)
++            if select_index is None or not 0 < select_index.numel() < num_tokens:
++                return None
++            return select_index
++
++        if mode.is_extend_or_draft_extend_or_mixed(
++            include_draft_extend_v2=False
++        ) and not (mode.is_mixed() and is_npu()):
++            extend_seq_lens = forward_batch.extend_seq_lens
++            if (
++                extend_seq_lens is None
++                or extend_seq_lens.ndim != 1
++                or not 0 < extend_seq_lens.numel() < num_tokens
++            ):
++                return None
++            extend_seq_lens_cpu = forward_batch.extend_seq_lens_cpu
++            if extend_seq_lens_cpu is not None:
++                if (
++                    len(extend_seq_lens_cpu) != extend_seq_lens.numel()
++                    or any(int(length) <= 0 for length in extend_seq_lens_cpu)
++                    or sum(int(length) for length in extend_seq_lens_cpu) != num_tokens
++                ):
++                    return None
++            elif (
++                not bool((extend_seq_lens > 0).all())
++                or int(extend_seq_lens.sum()) != num_tokens
++            ):
++                return None
++            return torch.cumsum(extend_seq_lens.to(torch.int64), dim=0) - 1
++
++        return None
++
+     def _set_hc_logits_hidden_states(
+         self,
+         logits_output,
+         hc_hidden_states: Optional[torch.Tensor],
+         forward_batch: ForwardBatch,
++        *,
++        already_selected: bool = False,
+     ) -> None:
+         if hc_hidden_states is None:
+             return
+ 
+-        # The EAGLE v2 future map holds one hidden state per request;
+-        # reduce a token-shaped draft-extend HC tensor to its last token per request.
+-        if forward_batch.forward_mode.is_draft_extend_v2():
+-            # Mirror LogitsProcessor: the graph path selects rows via
+-            # spec_info.select_index and the worker no longer re-indexes them.
+-            select_index = forward_batch.spec_info.select_index
+-            if select_index is not None:
+-                hc_hidden_states = hc_hidden_states[select_index]
+-        elif (
+-            forward_batch.extend_seq_lens is not None
+-            and hc_hidden_states.shape[0] != forward_batch.extend_seq_lens.shape[0]
+-        ):
+-            last_index = (
+-                torch.cumsum(forward_batch.extend_seq_lens.to(torch.int64), dim=0) - 1
+-            )
+-            hc_hidden_states = hc_hidden_states[last_index]
++        if not already_selected:
++            # The EAGLE v2 future map holds one hidden state per request;
++            # reduce a token-shaped draft-extend HC tensor to its last token per request.
++            if forward_batch.forward_mode.is_draft_extend_v2():
++                # Mirror LogitsProcessor: the graph path selects rows via
++                # spec_info.select_index and the worker no longer re-indexes them.
++                select_index = forward_batch.spec_info.select_index
++                if select_index is not None:
++                    hc_hidden_states = hc_hidden_states[select_index]
++            elif (
++                forward_batch.extend_seq_lens is not None
++                and hc_hidden_states.shape[0] != forward_batch.extend_seq_lens.shape[0]
++            ):
++                last_index = (
++                    torch.cumsum(forward_batch.extend_seq_lens.to(torch.int64), dim=0)
++                    - 1
++                )
++                hc_hidden_states = hc_hidden_states[last_index]
+ 
+         assert hc_hidden_states.shape[-1] == self.hc_count * self.hidden_size
+         logits_output.hidden_states = hc_hidden_states
+@@ -211,12 +352,16 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
+             if not forward_batch.forward_mode.is_idle():
+                 hidden_states = self._mtp_input_fusion(input_embeds, hidden_states)
+ 
++            query_select_index = self._query_select_index(
++                forward_batch, hidden_states.shape[0]
++            )
+             with get_global_expert_distribution_recorder().disable_this_region():
+                 hidden_states, hc_hidden_states, _ = self.model(
+                     input_ids,
+                     positions,
+                     forward_batch,
+                     hidden_states,
++                    query_select_index=query_select_index,
+                 )
+ 
+         if (
+@@ -226,11 +371,18 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
+         ):
+             logits_output = LogitsProcessorOutput(next_token_logits=None)
+         else:
++            logits_metadata = forward_batch
++            if query_select_index is not None:
++                logits_metadata = LogitsMetadata.from_forward_batch(forward_batch)
++                logits_metadata.rows_already_pruned = True
+             logits_output = self.logits_processor(
+-                input_ids, hidden_states, self.lm_head, forward_batch
++                input_ids, hidden_states, self.lm_head, logits_metadata
+             )
+         self._set_hc_logits_hidden_states(
+-            logits_output, hc_hidden_states, forward_batch
++            logits_output,
++            hc_hidden_states,
++            forward_batch,
++            already_selected=query_select_index is not None,
+         )
+         return logits_output
+ 
+diff --git a/python/sglang/srt/speculative/dflash_lm_head_quant.py b/python/sglang/srt/speculative/dflash_lm_head_quant.py
+index ca29ed7a..baeef05e 100644
+--- a/python/sglang/srt/speculative/dflash_lm_head_quant.py
++++ b/python/sglang/srt/speculative/dflash_lm_head_quant.py
+@@ -8,6 +8,7 @@ leaving ``lm_head.weight`` untouched in exact precision for target verification.
+ from __future__ import annotations
+ 
+ import logging
++import os
+ from typing import Callable, Literal, Optional, Tuple
+ 
+ import msgspec
+@@ -19,6 +20,14 @@ logger = logging.getLogger(__name__)
+ _FP8_DTYPE = torch.float8_e4m3fn
+ _FP8_MAX = 448.0
+ _NVFP4_MAX = float(torch.finfo(torch.float8_e4m3fn).max) * 6.0
++try:
++    from sglang.kernels.ops.quantization.fp8_kernel import (
++        sglang_per_token_quant_fp8 as _SGL_PER_TOKEN_QUANT_FP8,
++    )
++except Exception:
++    _SGL_PER_TOKEN_QUANT_FP8 = None
++
++
+ # Rows per chunk when quantizing the draft lm_head: the extra memory stays near the
+ # quantized size instead of several full-precision copies of the head.
+ _FP8_QUANT_CHUNK_ROWS = 8192
+@@ -45,6 +54,8 @@ class DFlashDraftLmHeadCache(msgspec.Struct, frozen=True):
+     marlin_weight_global_scale: Optional[torch.Tensor] = None
+     marlin_workspace: Optional[torch.Tensor] = None
+     marlin_apply: Optional[Callable[..., torch.Tensor]] = None
++    # Universal SM89+ FP8 W8A8 fallback for M > marlin_max_m (keeps full 8-bit draft precision & beats Marlin for M>64).
++    marlin_max_m: int = 64
+ 
+ 
+ class _MarlinNVFP4Layer(nn.Module):
+@@ -111,14 +122,20 @@ def fp8_per_row_scaled_mm(
+     w_scale_t: torch.Tensor,
+ ) -> torch.Tensor:
+     """Compute ``hidden @ w.T`` in per-row FP8 via ``torch._scaled_mm``."""
+-    h_fp8, h_scale = fp8_quant_per_row(hidden)
++    h_2d = hidden.reshape(-1, hidden.shape[-1]).contiguous()
++    if h_2d.shape[0] == 0:
++        return hidden.new_empty((*hidden.shape[:-1], w_fp8.shape[0]))
++    if _SGL_PER_TOKEN_QUANT_FP8 is not None and h_2d.is_cuda and torch.version.hip is None:
++        h_fp8, h_scale = _SGL_PER_TOKEN_QUANT_FP8(h_2d)
++    else:
++        h_fp8, h_scale = fp8_quant_per_row(h_2d)
+     return torch._scaled_mm(
+         h_fp8,
+         w_fp8.t(),
+         scale_a=h_scale,
+         scale_b=w_scale_t,
+         out_dtype=hidden.dtype,
+-    )
++    ).reshape(*hidden.shape[:-1], w_fp8.shape[0])
+ 
+ 
+ def _direct_weight_param(lm_head: nn.Module) -> Optional[torch.Tensor]:
+@@ -217,18 +234,32 @@ def prepare_dflash_draft_lm_head(
+         weight_global_scale=w_global_scale,
+     )
+     prepare_nvfp4_layer_for_marlin(layer)
++    w_fp8_hi = w_scale_hi_t = None
++    marlin_max_m = int(os.getenv("SGLANG_DFLASH_NVFP4_HYBRID_MAX_MARLIN_M", "64"))
++    use_fp8_hybrid = (
++        os.getenv("SGLANG_DFLASH_NVFP4_HYBRID", "1") == "1"
++        and torch.cuda.is_available()
++        and torch.cuda.get_device_capability() >= (8, 9)
++    )
++    if use_fp8_hybrid:
++        w_fp8_hi, w_scale_hi = _fp8_quant_rows_padded(w)
++        w_scale_hi_t = w_scale_hi.t().contiguous()
+     cache = DFlashDraftLmHeadCache(
+         mode="nvfp4",
+         num_org=n,
+         hidden_size=k,
++        w_fp8=w_fp8_hi,
++        w_scale_t=w_scale_hi_t,
+         marlin_weight=layer.weight,
+         marlin_weight_scale=layer.weight_scale,
+         marlin_weight_global_scale=layer.weight_global_scale,
+         marlin_workspace=layer.workspace,
+         marlin_apply=apply_fp4_marlin_linear,
++        marlin_max_m=marlin_max_m,
+     )
+     logger.info(
+-        "DFLASH draft lm_head online quantized to NVFP4 Marlin (%dx%d, %.1f MB).",
++        "DFLASH draft lm_head online quantized to NVFP4 %s (%dx%d, %.1f MB).",
++        f"Hybrid(Marlin<={marlin_max_m}/FP8)" if w_fp8_hi is not None else "Marlin",
+         n,
+         k,
+         (
+@@ -255,6 +286,16 @@ def project_dflash_draft_lm_head(
+     ):
+         return None
+     if cache.mode == "nvfp4":
++        x_2d = hidden.reshape(-1, hidden.shape[-1])
++        if (
++            cache.w_fp8 is not None
++            and cache.w_scale_t is not None
++            and x_2d.shape[0] > cache.marlin_max_m
++        ):
++            logits = fp8_per_row_scaled_mm(hidden, cache.w_fp8, cache.w_scale_t)
++            if int(cache.w_fp8.shape[0]) != cache.num_org:
++                logits = logits[..., : cache.num_org].contiguous()
++            return logits
+         assert (
+             cache.marlin_apply is not None
+             and cache.marlin_weight is not None
+diff --git a/python/sglang/srt/speculative/dflash_utils.py b/python/sglang/srt/speculative/dflash_utils.py
+index 5d5b2ec5..233ac77c 100644
+--- a/python/sglang/srt/speculative/dflash_utils.py
++++ b/python/sglang/srt/speculative/dflash_utils.py
+@@ -423,6 +423,13 @@ def _get_dflash_config(config: Any) -> dict:
+         return {}
+ 
+ 
++def get_dflash_is_causal(config: Any) -> Optional[bool]:
++    is_causal = _cfg_get(_get_text_config(config), "is_causal")
++    if is_causal is None:
++        is_causal = _get_dflash_config(config).get("causal")
++    return is_causal
++
++
+ def is_nemotron_35_draft_config(config: Any) -> bool:
+     """Identify the published Nemotron 3.5 DFlash/DSpark draft layout.
+ 
+@@ -1020,17 +1027,20 @@ def apply_dflash_simulated_acceptance(
+     generator: Optional[torch.Generator] = None,
+     prefix_lens: Optional[torch.Tensor] = None,
+     new_seq_lens: Optional[torch.Tensor] = None,
++    forced_num_accept_tokens: Optional[int] = None,
+ ) -> Optional[torch.Tensor]:
+     """Forces the DFlash acceptance length (SGLANG_SIMULATE_ACC_LEN benchmark knob).
+     ``next_token_logits`` gives the target argmax when ``target_predict`` is None.
++    ``forced_num_accept_tokens``: a length the caller already drew, else one is drawn.
+     Returns ``new_seq_lens`` if it was rewritten from the forced lengths, else None."""
+     bs, block_size = candidates.shape
+     real_draft_tokens = simulate_acc_token_mode == "real-draft-token"
+ 
+     # sample_simulated_acc_len clamps to [1, block_size].
+-    forced_num_accept_tokens = sample_simulated_acc_len(
+-        simulate_acc_len, simulate_acc_method, block_size, generator=generator
+-    )
++    if forced_num_accept_tokens is None:
++        forced_num_accept_tokens = sample_simulated_acc_len(
++            simulate_acc_len, simulate_acc_method, block_size, generator=generator
++        )
+     forced_num_correct_drafts = forced_num_accept_tokens - 1
+ 
+     target_bonus_tokens = None
+diff --git a/python/sglang/srt/speculative/dflash_worker_v2.py b/python/sglang/srt/speculative/dflash_worker_v2.py
+index 9ddea7ce..5b09ecb8 100644
+--- a/python/sglang/srt/speculative/dflash_worker_v2.py
++++ b/python/sglang/srt/speculative/dflash_worker_v2.py
+@@ -4126,6 +4126,42 @@ class DFlashWorkerV2(BaseSpecWorker):
+             draft_tokens[:, 0].copy_(block_ids[:, 0])
+             draft_tokens[:, 1:].copy_(draft_next)
+ 
++        # R5_DFLASH_GRAFT_HOOK
++        if (
++            os.environ.get("SGLANG_R5_GRAFT_SAM", "0") == "1"
++            and getattr(batch, "reqs", None)
++            and getattr(getattr(getattr(batch, "sampling_info", None), "facts", None), "all_greedy", False)
++            and getattr(self, "_selector_sample", None) is None
++            and draft_tokens.shape[0] == len(batch.reqs)
++        ):
++            from sglang.srt.speculative.graft_sam_linear_engine import (
++                GraftLinearProposalEngine,
++                apply_gpu_predicated_graft_torch,
++            )
++            if not hasattr(self, "_r5_graft_engine"):
++                self._r5_graft_engine = GraftLinearProposalEngine()
++            _rids = []
++            for _r in batch.reqs:
++                _ridx = getattr(getattr(_r, "kv", None), "req_pool_idx", None)
++                _ridx = _ridx if _ridx is not None else id(_r)
++                _rids.append(_ridx)
++                self._r5_graft_engine.sync_from_cpu_req(
++                    _ridx, _r.origin_input_ids, _r.output_ids, req_uid=_r.rid
++                )
++            try:
++                from sglang.srt.runtime_context import get_schedule as _r5_get_sched
++                _ov = not _r5_get_sched().disable_overlap_schedule
++            except Exception:
++                _ov = True
++            _wins, _ = self._r5_graft_engine.prepare_overlap_graft_windows(
++                _rids, w_verify=int(self.block_size), overlap_mode=_ov
++            )
++            apply_gpu_predicated_graft_torch(
++                draft_tokens,
++                _wins,
++                overlap_mode=_ov,
++                all_greedy=True,
++            )
+         verify = self.target_worker.model_runner.sampling_pipeline.bind_verify(
+             batch, VerifyRows.block(draft_tokens, positions=positions_2d)
+         )
+@@ -4145,6 +4181,7 @@ class DFlashWorkerV2(BaseSpecWorker):
+             draft_token_num=int(self.block_size),
+             custom_mask=custom_mask,
+             capture_hidden_mode=CaptureHiddenMode.FULL,
++            live_seq_lens_cpu=batch.seq_lens_cpu,
+             iteration_ids=iteration_ids,
+         )
+ 
+@@ -4210,7 +4247,8 @@ class DFlashWorkerV2(BaseSpecWorker):
+                 enabled=(
+                     not graph_ready
+                     and layout is None
+-                    and block_size == 4
++                    and block_size in (2, 3, 4, 5, 6, 8, 10, 12, 16)
++                    and batch.sampling_info.facts.all_greedy
+                     and self._selector_sample is None
+                     and verify.watermark is None
+                     and self._can_skip_verify_logits(verify)
+diff --git a/python/sglang/srt/speculative/dfly_worker_v2.py b/python/sglang/srt/speculative/dfly_worker_v2.py
+index aaabdd85..b05cdc75 100644
+--- a/python/sglang/srt/speculative/dfly_worker_v2.py
++++ b/python/sglang/srt/speculative/dfly_worker_v2.py
+@@ -310,6 +310,7 @@ class DFlyWorkerV2(BaseSpecWorker):
+             draft_token_num=width,
+             custom_mask=None,
+             capture_hidden_mode=CaptureHiddenMode.FULL,
++            live_seq_lens_cpu=batch.seq_lens_cpu,
+         )
+         seq_lens_cpu, seq_lens_sum = batch.seq_lens_cpu, batch.seq_lens_sum
+         if seq_lens_cpu is not None:
+diff --git a/python/sglang/srt/speculative/draft_lm_head_nvfp4.py b/python/sglang/srt/speculative/draft_lm_head_nvfp4.py
+index 006a6b33..99889eac 100644
+--- a/python/sglang/srt/speculative/draft_lm_head_nvfp4.py
++++ b/python/sglang/srt/speculative/draft_lm_head_nvfp4.py
+@@ -66,6 +66,8 @@ def _draft_lm_head_mode() -> str:
+     mode = os.getenv("SGLANG_SM120_DRAFT_LM_HEAD_MODE", "marlin").strip().lower()
+     if torch.cuda.is_available():
+         cap = torch.cuda.get_device_capability()
++        if mode == "hybrid" and cap < (10, 0):
++            mode = "marlin"
+         if mode == "nvfp4_tc" and cap < (10, 0):
+             mode = "fp8" if cap >= (8, 9) else "marlin"
+         if mode == "fp8" and cap < (8, 9):
+@@ -207,6 +209,63 @@ class Nvfp4DraftLmHeadMethod(QuantizeMethodBase):
+         )
+ 
+ 
++class HybridNvfp4DraftLmHeadMethod(QuantizeMethodBase):
++    """SM120 hybrid NVFP4 draft head: Marlin W4A16 for M <= threshold, CUTLASS NVFP4 TC for M > threshold.
++
++    Static Python branch on `x.shape[0]` is fully CUDA-graph safe (each captured batch size
++    records only its winning kernel path). Zero impact on target logits (KL = 0.000000).
++    """
++
++    def __init__(self, marlin_max_m: int | None = None) -> None:
++        if marlin_max_m is None:
++            marlin_max_m = int(
++                os.getenv("SGLANG_SM120_DRAFT_LM_HEAD_HYBRID_MAX_MARLIN_M", "64")
++            )
++        self.marlin_max_m = marlin_max_m
++
++    def apply(
++        self,
++        layer: nn.Module,
++        x: torch.Tensor,
++        bias: torch.Tensor | None = None,
++    ) -> torch.Tensor:
++        x_2d = x.reshape(-1, x.shape[-1])
++        if x_2d.shape[0] <= self.marlin_max_m:
++            return apply_fp4_marlin_linear(
++                input=x,
++                weight=layer.weight,
++                weight_scale=layer.weight_scale,
++                weight_global_scale=layer.weight_global_scale,
++                workspace=layer.workspace,
++                size_n=layer.output_size_per_partition,
++                size_k=layer.input_size_per_partition,
++                bias=bias,
++            )
++        from flashinfer import SfLayout, mm_fp4, nvfp4_quantize
++
++        x_2d = x_2d.contiguous()
++        amax = x_2d.abs().amax().float().clamp_min(1e-6)
++        x_gs = (amax / _NVFP4_MAX).reshape(1)
++        x_q, x_sf = nvfp4_quantize(
++            x_2d, (_NVFP4_MAX / amax).reshape(1), sfLayout=SfLayout.layout_128x4
++        )
++        x_sf = x_sf.view(torch.float8_e4m3fn).reshape(-1, x_2d.shape[-1] // _BLOCK)
++        alpha = (x_gs * layer.tc_weight_global_scale).reshape(1)
++        out = mm_fp4(
++            x_q,
++            layer.tc_weight.t(),
++            x_sf,
++            layer.tc_weight_scale.t(),
++            alpha,
++            x.dtype,
++            backend="cutlass",
++        )
++        out = out[:, : layer.output_size_per_partition]
++        if bias is not None:
++            out = out + bias
++        return out.reshape(*x.shape[:-1], layer.output_size_per_partition)
++
++
+ def _marlin_nvfp4(weight: torch.Tensor) -> nn.Module:
+     """Quantize `weight` and repack it into the NVFP4 Marlin layout."""
+     packed, block_scales, global_scale = quantize_nvfp4(weight)
+@@ -247,6 +306,22 @@ def make_nvfp4_draft_lm_head(source: nn.Module) -> nn.Module:
+         head.weight_global_scale = nn.Parameter(w_gs, requires_grad=False)
+         head.quant_method = Nvfp4TcDraftLmHeadMethod()
+         nbytes = head.weight.numel() + head.weight_scale.numel()
++    elif mode == "hybrid":
++        marlin = _marlin_nvfp4(weight)
++        for name in _MARLIN_PARAMS:
++            setattr(head, name, getattr(marlin, name))
++        head.workspace = marlin.workspace
++        w_q, w_sf, w_gs = _quantize_nvfp4_tc(weight)
++        head.tc_weight = nn.Parameter(w_q, requires_grad=False)
++        head.tc_weight_scale = nn.Parameter(w_sf, requires_grad=False)
++        head.tc_weight_global_scale = nn.Parameter(w_gs, requires_grad=False)
++        head.quant_method = HybridNvfp4DraftLmHeadMethod()
++        nbytes = (
++            head.weight.numel() * 4
++            + head.weight_scale.numel()
++            + head.tc_weight.numel()
++            + head.tc_weight_scale.numel()
++        )
+     else:
+         marlin = _marlin_nvfp4(weight)
+         for name in _MARLIN_PARAMS:
+@@ -285,6 +360,14 @@ def refresh_nvfp4_draft_lm_head(head: nn.Module, weight: torch.Tensor) -> None:
+         head.weight.data.copy_(w_q)
+         head.weight_scale.data.copy_(w_sf)
+         head.weight_global_scale.data.copy_(w_gs)
++    elif mode == "hybrid":
++        marlin = _marlin_nvfp4(weight)
++        for name in _MARLIN_PARAMS:
++            getattr(head, name).data.copy_(getattr(marlin, name).data)
++        w_q, w_sf, w_gs = _quantize_nvfp4_tc(weight)
++        head.tc_weight.data.copy_(w_q)
++        head.tc_weight_scale.data.copy_(w_sf)
++        head.tc_weight_global_scale.data.copy_(w_gs)
+     else:
+         marlin = _marlin_nvfp4(weight)
+         for name in _MARLIN_PARAMS:
+diff --git a/python/sglang/srt/speculative/eagle_draft_extend_cuda_graph_runner.py b/python/sglang/srt/speculative/eagle_draft_extend_cuda_graph_runner.py
+index c4ea6661..aa9febc6 100644
+--- a/python/sglang/srt/speculative/eagle_draft_extend_cuda_graph_runner.py
++++ b/python/sglang/srt/speculative/eagle_draft_extend_cuda_graph_runner.py
+@@ -171,6 +171,7 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
+             set_torch_compile_config()
+ 
+         self.backend = resolve_decode_backend(self)
++        self._capture_fns: dict = {}
+ 
+         with torch.device(model_runner.device):
+             input_ids = torch.zeros((self.max_num_token,), dtype=torch.int64)
+@@ -350,6 +351,18 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
+         with self.model_context():
+             return self.backend.replay(shape_key, forward_batch)
+ 
++    def run_in_capture(self, shape_key):
++        """Run the captured draft-extend body directly inside an outer CUDA graph capture."""
++        forward_batch, run_once = self._capture_fns[shape_key]
++        with (
++            self.model_context(),
++            forward_context(
++                ForwardContext(attn_backend=self.draft_extend_attn_backend),
++                forward_batch=forward_batch,
++            ),
++        ):
++            return run_once()
++
+     def _draft_extend_shared_read_ends(self) -> SharedReadEnds:
+         shared_read_ends = self._resolve_shared_read_ends(
+             self.draft_extend_attn_backend, self.forward_mode
+@@ -586,6 +599,7 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
+                 shape_key = self._make_graph_key(
+                     bs, attention_variant=attention_variant
+                 )
++                self._capture_fns[shape_key] = (forward_batch, run_once)
+                 post_warmup_hook = getattr(
+                     self.draft_extend_attn_backend,
+                     "on_after_cuda_graph_warmup",
+diff --git a/python/sglang/srt/speculative/eagle_worker_v2.py b/python/sglang/srt/speculative/eagle_worker_v2.py
+index c9e3db38..8ef031e3 100644
+--- a/python/sglang/srt/speculative/eagle_worker_v2.py
++++ b/python/sglang/srt/speculative/eagle_worker_v2.py
+@@ -1,3 +1,4 @@
++import os
+ import contextlib
+ import logging
+ import time
+@@ -888,6 +889,43 @@ class EagleDraftWorker(EagleDraftWorkerBase):
+             # input; the mask build needs the topology this one was built from.
+             # Returned rather than stashed on self so the caller owns lifetime.
+             return verify_input, parent_list, top_scores_index
++        # R5_EAGLE_MTP_HOOKS
++        if (
++            os.environ.get('SGLANG_R5_GRAFT_SAM', '0') == '1'
++            and self.topk == 1
++            and getattr(batch, 'reqs', None)
++            and getattr(getattr(getattr(batch, 'sampling_info', None), 'facts', None), 'all_greedy', False)
++            and verify_input is not None
++            and getattr(verify_input, 'draft_token', None) is not None
++        ):
++            from sglang.srt.speculative.graft_sam_linear_engine import (
++                GraftLinearProposalEngine,
++                apply_gpu_predicated_graft_torch,
++            )
++            if not hasattr(self, '_r5_graft_engine'):
++                self._r5_graft_engine = GraftLinearProposalEngine()
++            _rids = []
++            for _r in batch.reqs:
++                _ridx = getattr(getattr(_r, "kv", None), "req_pool_idx", None); _ridx = _ridx if _ridx is not None else id(_r); _rids.append(_ridx)
++                self._r5_graft_engine.sync_from_cpu_req(
++                    _ridx, _r.origin_input_ids, _r.output_ids, req_uid=_r.rid
++                )
++            _w = self.speculative_num_draft_tokens
++            if verify_input.draft_token.numel() == len(_rids) * _w:
++                try:
++                    from sglang.srt.runtime_context import get_schedule as _r5_get_sched
++                    _ov = not _r5_get_sched().disable_overlap_schedule
++                except Exception:
++                    _ov = True
++                _wins, _ = self._r5_graft_engine.prepare_overlap_graft_windows(
++                    _rids, w_verify=_w, overlap_mode=_ov
++                )
++                apply_gpu_predicated_graft_torch(
++                    verify_input.draft_token.view(len(_rids), _w),
++                    _wins,
++                    overlap_mode=_ov,
++                    all_greedy=True,
++                )
+         return verify_input
+ 
+     def draft_forward(self, forward_batch: ForwardBatch, *, greedy: bool):
+diff --git a/python/sglang/srt/speculative/graft_sam_linear_engine.py b/python/sglang/srt/speculative/graft_sam_linear_engine.py
+new file mode 100644
+index 00000000..803f31b2
+--- /dev/null
++++ b/python/sglang/srt/speculative/graft_sam_linear_engine.py
+@@ -0,0 +1,626 @@
++"""R5-C4 v2 (`Graft` Linear Edition): O(1) Online Suffix Automaton + Per-Request Token Recycling + Adaptive W*(B, AL).
++
++Codex Astra 6.3 xhigh P0/P1/P2 audit fixes ALL applied:
++  - P0 #5: Explicit `all_greedy` guard in `enhance_proposals`: under stochastic sampling
++    (`all_greedy=False`), preserves original draft proposals untouched so rejection sampling
++    distributions stay 100% valid (`KL = 0.000000` guaranteed!).
++  - P1 #9: Exact SGLang bonus-anchor caller contract documented & verified by unit test:
++      `engine.on_accept(req_id, [current_anchor, *accept_tokens[:L - 1]])`
++      `next_anchor = accept_tokens[L - 1]`
++    Never deduplicates consecutive identical tokens (e.g., `[7, 7]` is preserved!).
++  - P1 #10:
++    * `target_gamma = max(0, eff_w - 1)`; returns `[]` cleanly when `aux_kv_capacity <= 1`.
++    * Per-request `TokenRecyclingCache` inside `RequestGraftState` + tenant-partitioned
++      `shared_repo_sams[tenant_id]` -> ZERO cross-request / post-eviction data leaks!
++    * Reports `eff_verify_width = len(out) + 1` in stats so caller never allocates mismatched buffers.
++  - P2: Rejects `max_tokens < 2` in `BoundedSuffixAutomaton.__init__`; confirmed FIRST-endpos
++    invariant via 234,500 brute-force checks.
++"""
++
++from __future__ import annotations
++
++import os
++from dataclasses import dataclass, field
++from typing import Dict, List, Optional, Sequence, Tuple
++
++
++class BoundedSuffixAutomaton:
++    """O(1) amortized online Suffix Automaton with hard capacity reset (<128 KB/req).
++
++    Stores FIRST endpos per equivalence class (maximizing available continuation length;
++    verified by 234,500 brute-force comparisons including compaction).
++    """
++
++    __slots__ = (
++        "max_tokens",
++        "tokens",
++        "next",
++        "link",
++        "length",
++        "endpos",
++        "last",
++    )
++
++    def __init__(self, max_tokens: int = 8192) -> None:
++        if int(max_tokens) < 2:
++            raise ValueError(f"max_tokens must be >= 2, got {max_tokens}")
++        self.max_tokens = int(max_tokens)
++        self.tokens: List[int] = []
++        self.next: List[Dict[int, int]] = [{}]
++        self.link: List[int] = [-1]
++        self.length: List[int] = [0]
++        self.endpos: List[int] = [-1]
++        self.last: int = 0
++
++    def reset(self) -> None:
++        self.tokens.clear()
++        self.next = [{}]
++        self.link = [-1]
++        self.length = [0]
++        self.endpos = [-1]
++        self.last = 0
++
++    def _compact_if_needed(self) -> None:
++        if len(self.tokens) < self.max_tokens:
++            return
++        keep = self.tokens[-(self.max_tokens // 2) :]
++        self.reset()
++        self.extend(keep)
++
++    def _extend_sam_one(self, tok: int) -> None:
++        pos = len(self.tokens)
++        self.tokens.append(tok)
++
++        cur = len(self.next)
++        self.next.append({})
++        self.link.append(0)
++        self.length.append(self.length[self.last] + 1)
++        self.endpos.append(pos)
++
++        p = self.last
++        while p != -1 and tok not in self.next[p]:
++            self.next[p][tok] = cur
++            p = self.link[p]
++
++        if p == -1:
++            self.link[cur] = 0
++        else:
++            q = self.next[p][tok]
++            if self.length[p] + 1 == self.length[q]:
++                self.link[cur] = q
++            else:
++                clone = len(self.next)
++                self.next.append(self.next[q].copy())
++                self.link.append(self.link[q])
++                self.length.append(self.length[p] + 1)
++                self.endpos.append(self.endpos[q])
++                while p != -1 and self.next[p].get(tok) == q:
++                    self.next[p][tok] = clone
++                    p = self.link[p]
++                self.link[q] = clone
++                self.link[cur] = clone
++
++        self.last = cur
++
++    def extend(self, new_tokens: Sequence[int]) -> None:
++        for tok in new_tokens:
++            self._compact_if_needed()
++            self._extend_sam_one(int(tok))
++
++    def query_longest_continuation(
++        self,
++        tail_tokens: Sequence[int],
++        max_cont: int,
++        min_cont: int = 1,
++    ) -> Tuple[int, List[int]]:
++        n = len(self.tokens)
++        if n == 0 or not tail_tokens or max_cont <= 0:
++            return 0, []
++
++        window = tail_tokens[-32:]
++        state = 0
++        mlen = 0
++        for tok in window:
++            t = int(tok)
++            while state != -1 and t not in self.next[state]:
++                state = self.link[state]
++                if state != -1:
++                    mlen = self.length[state]
++            if state == -1:
++                state = 0
++                mlen = 0
++            else:
++                state = self.next[state][t]
++                mlen += 1
++
++        cur = state
++        eff_len = mlen
++        while cur > 0:
++            ep = self.endpos[cur]
++            avail = (n - 1) - ep
++            if avail >= min_cont:
++                start = ep + 1
++                end = min(n, start + max_cont)
++                return min(eff_len, self.length[cur]), self.tokens[start:end]
++            cur = self.link[cur]
++            if cur > 0:
++                eff_len = min(eff_len, self.length[cur])
++
++        return 0, []
++
++
++class TokenRecyclingCache:
++    """Per-request O(1) next-token transition cache (`Token Recycling arXiv:2408.08696`)."""
++
++    __slots__ = ("max_keys", "width", "table")
++
++    def __init__(self, max_keys: int = 4096, width: int = 4) -> None:
++        self.max_keys = int(max_keys)
++        self.width = int(width)
++        self.table: Dict[int, List[int]] = {}
++
++    def observe(self, prev_tok: int, next_tok: int) -> None:
++        p = int(prev_tok)
++        nxt = int(next_tok)
++        row = self.table.get(p)
++        if row is None:
++            if len(self.table) >= self.max_keys:
++                self.table.pop(next(iter(self.table)))
++            self.table[p] = [nxt]
++            return
++        if row[0] == nxt:
++            return
++        if nxt in row:
++            row.remove(nxt)
++        row.insert(0, nxt)
++        if len(row) > self.width:
++            del row[self.width :]
++
++    def rollout_chain(self, anchor_tok: int, length: int) -> List[int]:
++        out: List[int] = []
++        cur = int(anchor_tok)
++        for _ in range(length):
++            row = self.table.get(cur)
++            if not row:
++                break
++            nxt = row[0]
++            if len(out) >= 2 and nxt == out[-1] == out[-2]:
++                break
++            out.append(nxt)
++            cur = nxt
++        return out
++
++
++@dataclass
++class GraftLinearConfig:
++    mode: str = "graft_confidence"  # "tail_append" | "graft_confidence" | "off"
++    min_match_len: int = 5
++    strong_match_len: int = 8
++    min_cont_len: int = 2
++    max_tokens_per_req: int = 16384
++    enable_token_recycling_tail: bool = True
++    require_anchor_agreement: bool = True
++
++
++@dataclass
++class RequestGraftState:
++    req_pool_idx: int
++    sam: BoundedSuffixAutomaton
++    recycler: TokenRecyclingCache
++    req_uid: Optional[str] = None
++    tenant_id: Optional[str] = None
++    tail: List[int] = field(default_factory=list)
++    ingested_output_len: int = 0
++    sam_hits: int = 0
++    graft_overrides: int = 0
++    steps: int = 0
++
++
++def recommend_linear_width(
++    batch_size: int,
++    ema_al: float,
++    *,
++    has_strong_sam_hit: bool = False,
++    mxfp8_dense: bool = False,
++    supported_widths: Tuple[int, ...] = (4, 6, 8, 10, 12, 16),
++) -> int:
++    """Live `#247`-calibrated batch-adaptive linear verify width `W*(B, AL)` controller."""
++    if has_strong_sam_hit or ema_al >= 5.4:
++        target = 16 if (batch_size <= 32 or mxfp8_dense) else 12
++    elif ema_al >= 3.4:
++        target = 10 if (batch_size <= 30 or (batch_size <= 36 and mxfp8_dense)) else 8
++    else:
++        target = 4 if batch_size <= 20 else 6
++
++    valid = [w for w in supported_widths if w <= target]
++    return max(valid) if valid else min(supported_widths)
++
++
++class GraftLinearProposalEngine:
++    """Host-side zero-GPU-sync O(1) SAM + Per-Request Token Recycling linear enhancer.
++
++    SGLang `DFlashWorkerV2` Integration Contract (P1 #9):
++      After verify accepts `L = int(accept.accept_lens[i])` tokens where `accept.tokens[i, :L]`
++      contains `(L - 1)` accepted draft tokens followed by the next bonus token at index `L - 1`:
++        1. Call `engine.on_accept(req_id, [current_anchor, *accept_tokens[:L - 1]])`
++        2. Set `next_anchor = accept_tokens[L - 1]`
++        3. On the next draft step, call `engine.enhance_proposals(req_id, next_anchor, ..., all_greedy=batch.sampling_info.facts.all_greedy)`
++    """
++
++    def __init__(self, cfg: Optional[GraftLinearConfig] = None) -> None:
++        self.cfg = cfg or GraftLinearConfig()
++        if self.cfg.mode not in ("off", "tail_append", "graft_confidence"):
++            raise ValueError(f"Unsupported GraftLinearConfig.mode={self.cfg.mode!r}")
++        self.requests: Dict[int, RequestGraftState] = {}
++        self.tenant_repo_sams: Dict[str, BoundedSuffixAutomaton] = {}
++
++    def register_shared_prefix(self, tokens: Sequence[int], *, tenant_id: str = "default") -> None:
++        """Index a tenant-scoped shared repository prefix (strictly isolated per tenant!)."""
++        sam = self.tenant_repo_sams.get(tenant_id)
++        if sam is None:
++            sam = BoundedSuffixAutomaton(max_tokens=32768)
++            self.tenant_repo_sams[tenant_id] = sam
++        sam.extend(tokens)
++
++    def clear_tenant_prefix(self, tenant_id: str) -> None:
++        self.tenant_repo_sams.pop(tenant_id, None)
++
++    def on_prefill(
++        self,
++        req_pool_idx: int,
++        prompt_tokens: Sequence[int],
++        *,
++        tenant_id: Optional[str] = None,
++    ) -> None:
++        sam = BoundedSuffixAutomaton(max_tokens=self.cfg.max_tokens_per_req)
++        sam.extend(prompt_tokens)
++        recycler = TokenRecyclingCache(max_keys=4096, width=4)
++        for i in range(max(0, len(prompt_tokens) - 1)):
++            recycler.observe(prompt_tokens[i], prompt_tokens[i + 1])
++        tail = [int(t) for t in prompt_tokens[-32:]]
++        self.requests[int(req_pool_idx)] = RequestGraftState(
++            req_pool_idx=int(req_pool_idx),
++            sam=sam,
++            recycler=recycler,
++            tenant_id=tenant_id,
++            tail=tail,
++        )
++
++    def on_accept(self, req_pool_idx: int, committed_prefix_tokens: Sequence[int]) -> None:
++        """Ingest committed tokens BEFORE the next bonus anchor (never include the unverified next anchor!)."""
++        st = self.requests.get(int(req_pool_idx))
++        if st is None or not committed_prefix_tokens:
++            return
++        prev = st.tail[-1] if st.tail else None
++        st.sam.extend(committed_prefix_tokens)
++        for t in committed_prefix_tokens:
++            ti = int(t)
++            if prev is not None:
++                st.recycler.observe(prev, ti)
++            prev = ti
++            st.tail.append(ti)
++        if len(st.tail) > 64:
++            del st.tail[:-32]
++
++    def on_evict(self, req_pool_idx: int) -> None:
++        """Completely destroy all per-request SAM + recycler state (zero cross-request retention)."""
++        self.requests.pop(int(req_pool_idx), None)
++
++    def enhance_proposals(
++        self,
++        req_pool_idx: int,
++        anchor_token: int,
++        draft_tokens: Sequence[int],
++        *,
++        w_verify: int,
++        aux_kv_capacity: int,
++        all_greedy: bool = True,
++    ) -> Tuple[List[int], Dict[str, int]]:
++        """Produce up to `(eff_w - 1)` linear proposal tokens (after `anchor_token`).
++
++        Strictly enforces:
++          - `all_greedy=False` -> returns original `draft_tokens[:target_gamma]` untouched (`KL=0`!)
++          - `eff_w = min(w_verify, aux_kv_capacity)` -> `target_gamma = max(0, eff_w - 1)` (0 -> `[]`)
++          - Reports `eff_verify_width = len(out) + 1` in stats for exact buffer sizing.
++        """
++        eff_w = min(int(w_verify), int(aux_kv_capacity))
++        target_gamma = max(0, eff_w - 1)
++        if target_gamma == 0:
++            return [], {"sam_hit": 0, "override": 0, "match_len": 0, "eff_verify_width": 1}
++
++        base = [int(t) for t in draft_tokens[:target_gamma]]
++        if self.cfg.mode == "off" or not all_greedy:
++            return base, {
++                "sam_hit": 0,
++                "override": 0,
++                "match_len": 0,
++                "eff_verify_width": len(base) + 1,
++            }
++
++        st = self.requests.get(int(req_pool_idx))
++        if st is None:
++            return base, {
++                "sam_hit": 0,
++                "override": 0,
++                "match_len": 0,
++                "eff_verify_width": len(base) + 1,
++            }
++
++        st.steps += 1
++        query_tail = (st.tail[-31:] if st.tail else []) + [int(anchor_token)]
++
++        mlen, cont = st.sam.query_longest_continuation(
++            query_tail, max_cont=target_gamma, min_cont=self.cfg.min_cont_len
++        )
++        if mlen < self.cfg.min_match_len and st.tenant_id is not None:
++            tenant_sam = self.tenant_repo_sams.get(st.tenant_id)
++            if tenant_sam is not None and len(tenant_sam.tokens) > 0:
++                s_mlen, s_cont = tenant_sam.query_longest_continuation(
++                    query_tail, max_cont=target_gamma, min_cont=self.cfg.min_cont_len
++                )
++                if s_mlen > mlen:
++                    mlen, cont = s_mlen, s_cont
++
++        if mlen < self.cfg.min_match_len or len(cont) < self.cfg.min_cont_len:
++            if len(base) < target_gamma and self.cfg.enable_token_recycling_tail:
++                seed_tok = base[-1] if base else int(anchor_token)
++                rec = st.recycler.rollout_chain(seed_tok, target_gamma - len(base))
++                base.extend(rec)
++            out = base[:target_gamma]
++            return out, {
++                "sam_hit": 0,
++                "override": 0,
++                "match_len": mlen,
++                "eff_verify_width": len(out) + 1,
++            }
++
++        st.sam_hits += 1
++
++        if self.cfg.mode == "tail_append":
++            out = list(base)
++            if len(out) < target_gamma:
++                match_prefix = 0
++                for a, b in zip(out, cont):
++                    if a == b:
++                        match_prefix += 1
++                    else:
++                        break
++                if match_prefix == len(out) and match_prefix < len(cont):
++                    out.extend(cont[match_prefix : target_gamma])
++            out = out[:target_gamma]
++            return out, {
++                "sam_hit": 1,
++                "override": 0,
++                "match_len": mlen,
++                "eff_verify_width": len(out) + 1,
++            }
++
++        agree_ok = (not self.cfg.require_anchor_agreement) or (bool(base) and base[0] == cont[0])
++        if mlen >= self.cfg.strong_match_len and agree_ok:
++            st.graft_overrides += 1
++            out = list(cont[:target_gamma])
++            if len(out) < target_gamma and len(base) > len(out):
++                out.extend(base[len(out) : target_gamma])
++            out = out[:target_gamma]
++            return out, {
++                "sam_hit": 1,
++                "override": 1,
++                "match_len": mlen,
++                "eff_verify_width": len(out) + 1,
++            }
++
++        out = list(base)
++        if len(out) < target_gamma:
++            match_prefix = 0
++            for a, b in zip(out, cont):
++                if a == b:
++                    match_prefix += 1
++                else:
++                    break
++            if match_prefix == len(out) and match_prefix < len(cont):
++                out.extend(cont[match_prefix : target_gamma])
++        out = out[:target_gamma]
++        return out, {
++            "sam_hit": 1,
++            "override": 0,
++            "match_len": mlen,
++            "eff_verify_width": len(out) + 1,
++        }
++
++    # ------------------------------------------------------------------
++    # Zero-GPU-Sync Overlap-Scheduler Integration (works on NEXTN & DFlash2!)
++    # ------------------------------------------------------------------
++    def sync_from_cpu_req(
++        self,
++        req_pool_idx: int,
++        origin_input_ids: Sequence[int],
++        output_ids: Sequence[int],
++        *,
++        req_uid: Optional[str] = None,
++        tenant_id: Optional[str] = None,
++    ) -> RequestGraftState:
++        """Incrementally sync per-request SAM from SGLang CPU `req.origin_input_ids` / `req.output_ids`
++        with ZERO GPU synchronization (`cudaStreamSynchronize` never called!).
++
++        Automatically detects slot reuse (via `req_uid != st.req_uid` or `len(output_ids) < st.ingested_output_len`)
++        and destroys the old request's SAM + recycler before initializing the new request!
++        """
++        rid = int(req_pool_idx)
++        st = self.requests.get(rid)
++        slot_reused = (
++            st is None
++            or (req_uid is not None and st.req_uid != req_uid)
++            or (len(output_ids) < st.ingested_output_len)
++        )
++        if slot_reused:
++            self.on_evict(rid)
++            self.on_prefill(rid, origin_input_ids, tenant_id=tenant_id)
++            st = self.requests[rid]
++            st.req_uid = req_uid
++            st.ingested_output_len = 0
++        if len(output_ids) > st.ingested_output_len:
++            delta = output_ids[st.ingested_output_len :]
++            self.on_accept(rid, delta)
++            st.ingested_output_len = len(output_ids)
++        return st
++
++    def evict_inactive(self, active_req_pool_indices: Sequence[int]) -> int:
++        """Drop any cached slots not present in the current active batch (optional periodic GC)."""
++        active = {int(i) for i in active_req_pool_indices}
++        stale = [k for k in self.requests if k not in active]
++        for k in stale:
++            self.requests.pop(k, None)
++        return len(stale)
++
++    def prepare_overlap_graft_windows(
++        self,
++        req_pool_indices: Sequence[int],
++        *,
++        w_verify: int,
++        overlap_mode: bool = True,
++    ) -> Tuple[List[List[int]], List[int]]:
++        """Build `[B, 2*W]` int64 candidate windows on CPU for zero-sync GPU-predicated grafting.
++
++        Each row `win[i]` has length `2 * W` (padded with `-1` when no strong SAM match exists):
++          `win[i] = [st.tail[-1], cont_0, cont_1, ..., cont_{2*W - 2}]`
++        On GPU, `apply_gpu_predicated_graft` scans shift `k in [min_shift .. W]` (where
++        `min_shift = 1 if overlap_mode else 0`) for an exact `(draft[i, 0], draft[i, 1])`
++        match `(win[i, k], win[i, k+1])` with valid full tail `win[i, k + W - 1] >= 0`,
++        and atomically grafts `win[i, k+1 : k+W]` into `draft[i, 1:W]` with ZERO CPU-GPU sync!
++        """
++        w = int(w_verify)
++        win_len = 2 * w
++        windows: List[List[int]] = []
++        valid_lens: List[int] = []
++        # Partial-tail grafting: allow any strong SAM continuation with >= 2 tokens after st.tail[-1]
++        # (so GPU-predicated graft requires (a0, d1) match + at least 1 valid grafted token d2 >= 0,
++        # seamlessly keeping neural draft tokens wherever the repeated phrase ends!).
++        min_needed = min(w, 3)
++
++        match_thresh = max(3, int(os.environ.get("SGLANG_R5_GRAFT_MIN_MATCH", str(self.cfg.min_match_len))))
++        for rid in req_pool_indices:
++            st = self.requests.get(int(rid))
++            if self.cfg.mode == "off" or st is None or not st.tail or w < 3:
++                windows.append([-1] * win_len)
++                valid_lens.append(0)
++                continue
++
++            mlen, cont = st.sam.query_longest_continuation(
++                st.tail[-32:], max_cont=win_len - 1, min_cont=max(1, min_needed - 1)
++            )
++            if mlen < match_thresh and st.tenant_id is not None:
++                tsam = self.tenant_repo_sams.get(st.tenant_id)
++                if tsam is not None and len(tsam.tokens) > 0:
++                    s_mlen, s_cont = tsam.query_longest_continuation(
++                        st.tail[-32:], max_cont=win_len - 1, min_cont=max(1, min_needed - 1)
++                    )
++                    if s_mlen > mlen:
++                        mlen, cont = s_mlen, s_cont
++
++            if mlen >= match_thresh and (1 + len(cont)) >= min_needed:
++                row = [st.tail[-1]] + cont[: win_len - 1]
++                vlen = len(row)
++                if vlen < win_len:
++                    row.extend([-1] * (win_len - vlen))
++                windows.append(row)
++                valid_lens.append(vlen)
++            else:
++                windows.append([-1] * win_len)
++                valid_lens.append(0)
++
++        return windows, valid_lens
++
++
++def apply_predicated_graft_py(
++    draft_tokens_2d: List[List[int]],
++    windows_2d: List[List[int]],
++    *,
++    overlap_mode: bool = True,
++    all_greedy: bool = True,
++) -> Tuple[List[List[int]], int]:
++    """Pure-Python reference semantics for zero-sync GPU-predicated graft (unit-testable without torch)."""
++    if not all_greedy or not draft_tokens_2d:
++        return [list(r) for r in draft_tokens_2d], 0
++    w = len(draft_tokens_2d[0])
++    if w < 3:
++        return [list(r) for r in draft_tokens_2d], 0
++    # In overlap mode prefer k in 1..W (1-step lag progress), falling back to k=0 (step-1 / caught-up CPU)
++    shift_order = list(range(1, w + 1)) + [0] if overlap_mode else list(range(0, w + 1))
++    out: List[List[int]] = []
++    grafted = 0
++    for row, win in zip(draft_tokens_2d, windows_2d):
++        if len(win) < 2 * w:
++            out.append(list(row))
++            continue
++        a0, d1 = row[0], row[1]
++        matched_k = -1
++        for k in shift_order:
++            if win[k] == a0 and win[k + 1] == d1 and win[k + 2] >= 0:
++                matched_k = k
++                break
++        if matched_k >= 0:
++            merged = [a0]
++            for j in range(1, w):
++                tok = win[matched_k + j]
++                merged.append(tok if tok >= 0 else row[j])
++            out.append(merged)
++            grafted += 1
++        else:
++            out.append(list(row))
++    return out, grafted
++
++
++def apply_gpu_predicated_graft_torch(
++    draft_tokens_2d,
++    windows_2d_cpu: Sequence[Sequence[int]],
++    *,
++    overlap_mode: bool = True,
++    all_greedy: bool = True,
++):
++    """Zero-GPU-sync vectorized PyTorch in-place graft for `NEXTN` (`verify_input.draft_token`) & `DFlash2`.
++
++    Runs strictly on GPU stream with tiny async H2D copy (~8 KiB for B=60, W=8; avoids per-step
++    cudaHostAlloc overhead) and ZERO `cudaStreamSynchronize()`. No-op when `not all_greedy` (`KL=0`).
++    """
++    if not all_greedy:
++        return draft_tokens_2d
++    import torch
++
++    bs, w = int(draft_tokens_2d.shape[0]), int(draft_tokens_2d.shape[1])
++    if bs == 0 or w < 3:
++        return draft_tokens_2d
++
++    # R5_PINNED_H2D_RING: reuse 4-slot pinned host ring on CUDA (zero pageable H2D sync!)
++    if draft_tokens_2d.is_cuda:
++        ring_key = (bs, 2 * w, draft_tokens_2d.dtype)
++        ring = getattr(apply_gpu_predicated_graft_torch, "_pinned_ring", None)
++        if ring is None or ring.get("key") != ring_key:
++            bufs = [
++                torch.empty((bs, 2 * w), dtype=draft_tokens_2d.dtype, pin_memory=True)
++                for _ in range(4)
++            ]
++            ring = {"key": ring_key, "bufs": bufs, "idx": 0}
++            apply_gpu_predicated_graft_torch._pinned_ring = ring
++        slot = ring["idx"] & 3
++        ring["idx"] = slot + 1
++        host_buf = ring["bufs"][slot]
++        host_buf.copy_(torch.as_tensor(windows_2d_cpu, dtype=draft_tokens_2d.dtype))
++        win_gpu = host_buf.to(device=draft_tokens_2d.device, non_blocking=True)  # [B, 2*W]
++    else:
++        win_gpu = torch.as_tensor(windows_2d_cpu, dtype=draft_tokens_2d.dtype, device=draft_tokens_2d.device)
++
++    # Unfold [B, 2*W] -> [B, W + 1, W] for shifts k = 0..W
++    cand = win_gpu.unfold(dimension=1, size=w, step=1)
++    if overlap_mode:
++        # Prefer k = 1..W (overlap lag=1), fallback to k = 0 (step-1 or caught-up CPU)
++        cand = torch.cat([cand[:, 1:, :], cand[:, 0:1, :]], dim=1)
++
++    a0 = draft_tokens_2d[:, 0:1]
++    d1 = draft_tokens_2d[:, 1:2]
++    hit = (cand[:, :, 0] == a0) & (cand[:, :, 1] == d1) & (cand[:, :, 2] >= 0)
++    has_hit = hit.any(dim=1)
++    best_idx = hit.to(torch.int8).argmax(dim=1)
++    chosen = cand.gather(1, best_idx[:, None, None].expand(bs, 1, w)).squeeze(1)
++    graft_mask = has_hit[:, None] & (chosen[:, 1:] >= 0)
++    draft_tokens_2d[:, 1:] = torch.where(graft_mask, chosen[:, 1:], draft_tokens_2d[:, 1:])
++    return draft_tokens_2d

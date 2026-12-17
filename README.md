@@ -6,18 +6,19 @@ For autonomous AI coding agents, see [AGENTS.md](AGENTS.md).
 
 ## Universal optimization stack (SM80 through SM120)
 
-All core throughput, prefill, tail-latency, memory, and long-context gains come from two architecture-agnostic universal overlays (`patches/r3_universal_overlay.patch` and `patches/r4_universal_overlay.patch`) that run across NVIDIA SM80, SM89, SM90, SM100, and SM120 GPUs with `KL = 0.000000` bit-exact logit parity:
+All core throughput, prefill, tail-latency, memory, mid-batch `xhigh`, and long-context gains come from three architecture-agnostic universal overlays (`patches/r3_universal_overlay.patch`, `patches/r4_universal_overlay.patch`, and `patches/r5_universal_overlay.patch`) that run across NVIDIA SM80, SM89, SM90, SM100, and SM120 GPUs with `KL = 0.000000` bit-exact logit parity:
 
-- QSA sparse attention: FP4 single-pass and per-tile row-packed decode (`B2`/`B3`/`B4`) with dynamic `multi_processor_count` tiling, bounded graph metadata page-table copies, universal grouped verify-row FP8 indexer (`d in {2, 3, 4, 8}`), CUDA sparse top-k v2, and 0-bit-diff CUDA chunked QSA prefill.
-- Native BF16 CUDA-graph logits buffer with lazy FP32 promotion (`-2.0 GiB` VRAM, removes redundant FP32 casts on greedy steps while preserving FP32 for sampled requests and logprobs).
-- GDN linear attention: replay-SSM lazy-fold ring (`L=16` or `L=32`), zero-spill inline GDN pre-fold, deferred lazy conv commit with CUDA verify conv (`kS in {3, 4, 8}`), and SM-aware context-parallel dispatch for skewed mixed-length prefill batches.
+- QSA sparse attention: FP4 single-pass, per-tile row-packed decode (`B2`/`B3`/`B4`), and mid-batch Split-K `pack4` (`B=10..60`, `1.53x-2.06x`) with dynamic `multi_processor_count` tiling, bounded graph metadata page-table copies, universal grouped and tiled verify-row FP8 indexer (`d in {2, 3, 4, 8, 10, 12, 16}`), CUDA sparse top-k v2, and 0-bit-diff CUDA chunked QSA prefill.
+- MoE activation fusion: 0-bit-diff SM89-SM120 CUDA `fused_silu_mul_quant_fp8` (`I=512`, `12x` faster than unfused SwiGLU + quant, `0` FP8/scale/E2E bit differences, auto-fallback on SM80) paired with Zipfian split Triton 3.9 `w13`/`_down.json` configs.
+- Native BF16 CUDA-graph logits buffer with lazy FP32 promotion (`-2.0 GiB` VRAM, removes redundant FP32 casts on greedy steps while preserving FP32 for sampled requests and logprobs) and Hybrid draft `lm_head` (`Marlin W4A16 <= 64`, `NVFP4 TC` or `FP8 W8A8 > 64`, `-0.45 ms` at `B=1` and `-0.26 ms` at `B=30`).
+- GDN linear attention: replay-SSM lazy-fold ring (`L=16` or `L=32`), zero-spill inline GDN pre-fold, deferred lazy conv commit with odd- and wide-`kS` CUDA verify conv (`kS % 2 == 1` fix, `kS in {3, 4, 5, 6, 8, 10, 12, 16}`), opt-in Zero-Sync Partial-Tail Graft O(1) SAM (`MIN_MATCH=8`), and SM-aware context-parallel dispatch for skewed mixed-length prefill batches.
 - HyperConnection: exact early inject-gate split (`hc_inject_gate_exact` + `hc_combine_apply_exact`) paired with L2-tiled cuBLAS mix for large-M prefill (`0` bit differences).
 - Continuous SLA scheduling: `--stream-interval 1` across high-batch profiles plus `--prefill-decode-interval 1` in `fp8_throughput_sla` to prevent long-context prefill head-of-line stalls.
 - Runtime capability auto-dispatch in `scripts/deploy.sh`: selects compatible KV cache dtype (`fp4_e4m3_block16` on SM100+, `fp8_e4m3` on SM89/SM90, `bf16` on SM80), QSA indexer and draft `lm_head` precision (`fp8` on SM89+, `bf16` on SM80), and safe VRAM headroom (`<= 0.80` on `< 90 GiB` GPUs).
 
 ## Verified performance and billing (Colab G4 96 GB, 0% prefix cache)
 
-All numbers below use realistic mixed EN, ZH, Code, and Math workloads with 0% prefix cache overlap (Round 4 frozen stack, `configs/launch_profiles.json` schema `4.0-frozen`).
+All numbers below use realistic mixed EN, ZH, Code, and Math workloads with 0% prefix cache overlap (Round 4 + Round 5 frozen stack, `configs/launch_profiles.json` schema `5.0-frozen`).
 
 | Metric | `fp8_throughput_peak` (high-concurrency champion) | `fp8_throughput_sla` (continuous and long-ctx SLA) | `fp8_peak_balanced` (solo, interactive, 128K default) | `bf16_heretic_v3` (full BF16) |
 |---|---|---|---|---|
@@ -31,7 +32,15 @@ All numbers below use realistic mixed EN, ZH, Code, and Math workloads with 0% p
 
 Concurrency scaling for `fp8_throughput_peak` (`B = 64, 256, 512, 704, 896`): steady `5,217`, `12,235`, `16,016`, `17,469`, `18,286 tok/s` (`ITL p95`: `33.8`, `74.6`, `89.7`, `113.8`, `132.6 ms`). Optional profile `fp8_throughput_lowlat` (`MTP-3 d=4, B=704, L=32`) delivers `17,538.0 tok/s` peak steady at lower per-request step latency.
 
-See [OPTIMIZATION_REPORT.md](OPTIMIZATION_REPORT.md) for the full Round 1 through Round 4 experiment log, [docs/OPTIMIZATION_DECISION_ARCHIVE.md](docs/OPTIMIZATION_DECISION_ARCHIVE.md) for leave-one-out ablation and operational tradeoffs, and [docs/ROUND4_2X_OPPORTUNITY_AUDIT.md](docs/ROUND4_2X_OPPORTUNITY_AUDIT.md) for the prefill and long-context bottleneck analysis.
+### Round 5 `B <= 30` `reasoning_effort="xhigh"` & `1M` Radix Certified Profiles (`KL = 0.000000`)
+
+| Profile | Drafter & Stack | `zero_cache` (512t, `0%` cache) `B=1 / 10 / 20 / 30` | `coding_edit` (1024t) `B=1 / 10 / 20 / 30` | Verification |
+|---|---|---|---|---|
+| `fp8_peak_balanced` *(Upgraded `1M` Daily Default)* | `Blackfrost-AI/Cyber-Frost-35B-DFlash2` (`W=8`), Radix ON, `1M` ctx, `#57301`, `Hybrid`, `R5-C7a/b` | `380.2` (`7.2 ms`) `/ 1,507.9 (AL=3.10) / 2,292.2 / 3,088.4` | `461.9` (`7.4 ms`) `/ 1,711.3` (`TTFT 250 ms`) `/ 2,650.0` (`2,298` wall) `/ 3,507.5` (`3,055.4` wall, `81.1%` hit, `TTFT 271 ms`) | `KL = 0.000000` (`1,325/1,325`), `3.66M` FP4 KV tokens, `22.6-23.2 GB` free |
+| `fp8_xhigh_midbatch_mtp4` | Native `MTP d=4`, `L=32`, `#56524` KV-only draft extend, `hybrid` head, `R5-C7a/b` | `376.8 / 1,480 / 2,452 / 3,379` (`6.5-23.1 ms`, `+9.7%` B=30, `2,999` wall) | `440.7 / 1,592 / 2,579 / 3,481` (`6.6-25.0 ms`, `0%` cache) | `KL = 0.000000` (`1,325/1,325`), full 37-test PASS (`coding 6/6, math 5/6 [baseline match], zh 4/4, json 4/4, think 3/3, uncensored 10/10, ppl 1.176`) |
+| `fp8_xhigh_agent_cyberfrost` | `Blackfrost-AI/Cyber-Frost-35B-DFlash2` (`W=8`), `L=32`, `Marlin<=64/FP8>64`, `R5-C7a/b` | `389.9` (`+7.5%`) `/ 1,476 / 2,431 / 3,222` (`7.3-27.8 ms`) | `434.4` (`453.0` Graft) `/ 1,791 / 2,766 / 3,909` (`4,101` @ 512t, `0%` cache) | `KL = 0.000000`, `24/24` integrity, `10/10` uncensored (`ppl 1.175`) |
+
+See [OPTIMIZATION_REPORT.md](OPTIMIZATION_REPORT.md) for the full Round 1 through Round 5 experiment log, [docs/OPTIMIZATION_DECISION_ARCHIVE.md](docs/OPTIMIZATION_DECISION_ARCHIVE.md) for leave-one-out ablation, hard-killed anti-drift ledger, and operational tradeoffs, and [docs/ROUND4_2X_OPPORTUNITY_AUDIT.md](docs/ROUND4_2X_OPPORTUNITY_AUDIT.md) for the prefill and long-context bottleneck analysis.
 
 ## Prerequisites
 
@@ -57,7 +66,7 @@ cd qwen4-g4-turbo
 
 ### Option A: Fresh zero-cache deploy (15 to 18 minutes)
 
-This path installs SGLang from GitHub and PyPI, applies `patches/r3_universal_overlay.patch` and `patches/r4_universal_overlay.patch`, compiles the kernels, and downloads model weights directly to the Colab VM with `HF_XET_HIGH_PERFORMANCE=1` (no weights are downloaded to your local machine).
+This path installs SGLang from GitHub and PyPI, applies `patches/r3_universal_overlay.patch`, `patches/r4_universal_overlay.patch`, and `patches/r5_universal_overlay.patch`, compiles the kernels, and downloads model weights directly to the Colab VM with `HF_XET_HIGH_PERFORMANCE=1` (no weights are downloaded to your local machine).
 
 Deploy the high-concurrency champion (`18.4K tok/s`, `MTP-2 d=3`, `B=896`, `0%` cache):
 
@@ -171,7 +180,7 @@ On `NVIDIA RTX PRO 6000 Blackwell Server Edition` (`capability == (12, 0)`), `co
 
 ## Upstream SGLang contributions
 
-Eight universal cross-GPU PRs submitted to `sgl-project/sglang` (all local patches and tests staged in `upstream_prs/`; see [upstream_prs/SUBMITTED_PRS.md](upstream_prs/SUBMITTED_PRS.md)):
+Nine universal cross-GPU PRs submitted to `sgl-project/sglang` (all local patches and tests staged in `upstream_prs/`; `619 passed, 273 subtests passed, 0 failed` on SM120; see [upstream_prs/SUBMITTED_PRS.md](upstream_prs/SUBMITTED_PRS.md)):
 
 - [sgl-project/sglang#58711](https://github.com/sgl-project/sglang/pull/58711): bound QSA graph row metadata page-table copies to `active_pages` (`pr06`).
 - [sgl-project/sglang#58714](https://github.com/sgl-project/sglang/pull/58714): opt-in native BF16 `GraphSharedOutput` logits buffer with lazy FP32 promotion (`pr07`).
@@ -181,7 +190,8 @@ Eight universal cross-GPU PRs submitted to `sgl-project/sglang` (all local patch
 - [sgl-project/sglang#58751](https://github.com/sgl-project/sglang/pull/58751): SM-aware context-parallel dispatch for skewed GDN FlashInfer prefill batches (`pr14`).
 - [sgl-project/sglang#58752](https://github.com/sgl-project/sglang/pull/58752): L2-tiled cuBLAS large-M HyperConnection `mix()` with 0 bit differences (`pr12`).
 - [sgl-project/sglang#58753](https://github.com/sgl-project/sglang/pull/58753): opt-in zero-spill inline GDN ReplaySSM pre-fold with lifecycle drain and invalidation (`pr13`).
-- Follow-up offers on open dependent PRs: QSA FP4 single-pass + per-tile row packing ([#58344 comment](https://github.com/sgl-project/sglang/pull/58344#issuecomment-7764451495), `pr01` / `pr01b`), SM80+ CUDA chunked QSA prefill ([#58344 comment](https://github.com/sgl-project/sglang/pull/58344#issuecomment-7769548465), `pr11`), and GDN `kS=3` + opt-in lazy conv commit ([#55489 comment](https://github.com/sgl-project/sglang/pull/55489#issuecomment-7764452980), `pr08`).
+- [sgl-project/sglang#59023](https://github.com/sgl-project/sglang/pull/59023): opt-in bit-exact SM89 through SM120 CUDA `fused_silu_mul_quant_fp8` for 4x128 block-FP8 MoE (`12x` on `I=512`, `pr15/0002`).
+- Follow-up offers on dependent PRs: QSA FP4 single-pass + per-tile row packing ([#58344 comment](https://github.com/sgl-project/sglang/pull/58344#issuecomment-7764451495), `pr01` / `pr01b`), SM80+ CUDA chunked QSA prefill ([#58344 comment](https://github.com/sgl-project/sglang/pull/58344#issuecomment-7769548465), `pr11`), QSA FP4 Split-K `pack4` ([#58344 comment](https://github.com/sgl-project/sglang/pull/58344#issuecomment-7799317253), `pr16/0001`), GDN `kS=3` + opt-in lazy conv commit ([#55489 comment](https://github.com/sgl-project/sglang/pull/55489#issuecomment-7764452980), `pr08`), odd-`kS` `gdn_verify_conv` fix ([#55489 comment](https://github.com/sgl-project/sglang/pull/55489#issuecomment-7799316271), `pr15/0001`), and tiled grouped verify MQA indexer for wide `d` ([#58750 comment](https://github.com/sgl-project/sglang/pull/58750#issuecomment-7799315227), `pr16/0002`).
 
 ## Repository layout
 
@@ -194,9 +204,9 @@ qwen4-g4-turbo/
 │   ├── stop.sh                       # Scoped session stop (-s) and account-wide zero-billing stop (--all)
 │   ├── remote_job.sh                 # Detached cloud tmux job runner (start, status, tail, wait, kill)
 │   └── sync_drive_cache.sh           # Two-folder Google Drive warm-cache push, pull, and status via colab drivemount
-├── configs/                          # SGLang installer, launch_profiles.json (v4.0), hook patcher, Triton MoE JSONs
-├── kernels/                          # Optional SM120-only CUDA kernels (dynamically gated on cap == (12, 0))
-├── patches/                          # PR #56441 patch + Universal SM80-SM120 Round 3 & Round 4 overlays
+├── configs/                          # SGLang installer, launch_profiles.json (v5.0), hook patcher, Triton MoE JSONs
+├── kernels/                          # SM89+ fused SwiGLU+FP8 quant + optional SM120-only CUDA kernels (cap-gated)
+├── patches/                          # PR #56441 patch + Universal SM80-SM120 Round 3, Round 4, and Round 5 overlays
 ├── benchmarks/                       # Streaming latency, prefill/long-ctx (bench_prefill_longctx.py), parity, wraparound, 37-test eval
 ├── experiments_b/                    # High-concurrency benchmark harness (bench_high_batch.py)
 ├── optimization/                     # GOES evolutionary search framework and SM120 roofline model

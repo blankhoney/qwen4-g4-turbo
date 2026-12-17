@@ -8,9 +8,13 @@
 #   3. patches/r4_universal_overlay.patch (Universal SM80-SM120 Round 4 bit-exact wins: #58151 QSA top-k v2,
 #      #10741 SM-aware skewed GDN CP, W4 grouped QSA FP8 indexer, W5 v2 no-spill inline GDN pre-fold,
 #      W6b L2-tiled cuBLAS HC mix + L2-aware auto apply_norm, W3 v3 0-bit-diff CUDA chunked QSA prefill)
-#   4. Python venv with uv overrides (outlines-core>=0.2.11, pyyaml>=6.0.2), transformers>=5.27.1, ninja
-#   5. Evolved SM120 Triton MoE configs (triton_3_9_0, M=16..16384)
-#   6. Unified custom SM120 CUDA kernel (dynamically gated on cap==(12,0)) & FA4 glue via configs/patch_sglang_custom.py
+#   4. patches/r5_universal_overlay.patch (Universal SM80-SM120 Round 5 KL=0.000000 wins: R5-C1 odd+wide kS GDN
+#      verify conv fix + greedy BF16 guard, R5-C2 QSA FP4 Split-K pack4 + W4 tiled MQA, R5-C3 Hybrid NVFP4/FP8/TC
+#      draft lm_head, R5-C7a 12x faster SM89+ CUDA fused SwiGLU+FP8 quant hook, R5-C4 opt-in Zero-Sync Graft SAM,
+#      and upstream backports #56524, #57301, #57020, #57562)
+#   5. Python venv with uv overrides (outlines-core>=0.2.11, pyyaml>=6.0.2), transformers>=5.27.1, ninja
+#   6. Pareto-optimal Round 4 + Round 5 Zipfian SM120 Triton MoE configs (triton_3_9_0, M=16..16384)
+#   7. Unified custom SM120 CUDA kernel (dynamically gated on cap==(12,0)) & FA4 glue via configs/patch_sglang_custom.py
 set -euo pipefail
 
 SGLANG_DIR="${SGLANG_DIR:-/opt/sglang}"
@@ -21,6 +25,7 @@ REPO_DIR="${REPO_DIR:-/root/qwen4-g4-turbo}"
 APPLY_PR56441="${APPLY_PR56441:-1}"
 APPLY_R3_OVERLAY="${APPLY_R3_OVERLAY:-1}"
 APPLY_R4_OVERLAY="${APPLY_R4_OVERLAY:-1}"
+APPLY_R5_OVERLAY="${APPLY_R5_OVERLAY:-1}"
 APPLY_CUSTOM_PATCHES="${APPLY_CUSTOM_PATCHES:-1}"
 
 echo "=== [1/6] Hardware & System Snapshot ==="
@@ -93,6 +98,16 @@ if [ "$APPLY_R4_OVERLAY" = "1" ] && [ -f "$REPO_DIR/patches/r4_universal_overlay
   fi
 fi
 
+if [ "$APPLY_R5_OVERLAY" = "1" ] && [ -f "$REPO_DIR/patches/r5_universal_overlay.patch" ]; then
+  if [ ! -f "$SGLANG_DIR/python/sglang/srt/speculative/graft_sam_linear_engine.py" ] \
+     || ! grep -q "HybridNvfp4DraftLmHeadMethod" "$SGLANG_DIR/python/sglang/srt/speculative/draft_lm_head_nvfp4.py" 2>/dev/null; then
+    echo "Applying patches/r5_universal_overlay.patch (Universal SM80-SM120 Round 5 KL=0.000000 overlay)..."
+    git apply "$REPO_DIR/patches/r5_universal_overlay.patch"
+  else
+    echo "Round 5 universal overlay already present; skipping patch."
+  fi
+fi
+
 echo "SGLang base commit: $(git rev-parse HEAD)"
 
 echo "=== [3/6] Python Environment Setup ==="
@@ -160,14 +175,23 @@ import sglang.kernels.ops.elementwise.hc_early_gate_exact as _hc_early
 import sglang.kernels.ops.mamba.gdn_verify_conv as _gdn_conv
 from sglang.kernels.ops.attention.sparse_gqa_prefill_sm120 import can_use_sparse_gqa_prefill_chunked
 import sglang.srt.layers.hyperconnection as _hc_mod
+import sglang.srt.speculative.draft_lm_head_nvfp4 as _draft_nvfp4
+import sglang.srt.speculative.graft_sam_linear_engine as _graft_sam
+import sys as _sys
+_sys.path.insert(0, "$REPO_DIR/kernels")
+import fused_silu_mul_quant_fp8 as _r5_c7
 assert hasattr(FlashAttentionBackend, "glue_draft_metadata"), "Missing FA4 glue_draft_metadata hook!"
 assert callable(can_use_sparse_gqa_prefill_chunked), "Missing Round 4 W3 v3 chunked QSA prefill hook!"
 assert hasattr(_hc_mod, "_mix_tile_rows"), "Missing Round 4 W6b L2-tiled HC hook!"
+assert hasattr(_draft_nvfp4, "HybridNvfp4DraftLmHeadMethod"), "Missing Round 5 Hybrid draft lm_head hook!"
+assert hasattr(_graft_sam, "GraftLinearProposalEngine"), "Missing Round 5 Graft SAM engine!"
+assert callable(_r5_c7.fused_silu_mul_quant_fp8), "Missing Round 5 R5-C7a CUDA SwiGLU+FP8 kernel!"
 print("dflash_lm_head_quant:", _dflash_quant.__file__)
 print("dflash_model:", _dflash_model.__file__)
 print("hc_early_gate_exact:", _hc_early.__file__)
 print("gdn_verify_conv:", _gdn_conv.__file__)
 print("r4_universal_hooks: OK")
+print("r5_universal_hooks: OK")
 print("fa4_glue_hook: OK")
 print("ENV_VERIFY_OK")
 PY

@@ -122,11 +122,13 @@ stop_local_tunnel() {
 # Cloud-side Colab Pro+ Background Execution keepalive:
 # Keeps the Colab Jupyter kernel marked BUSY via a zero-CPU sleep loop (5-min iopub heartbeat)
 # so Colab's idle-reaper does not prune the GPU VM when the local machine sleeps.
-# Pause cleanly via `stop_kernel_keepalive` before running `colab drivemount`.
+# Auto-reattaches across transient Jupyter WebSocket drops; pause cleanly via
+# `stop_kernel_keepalive` before running `colab drivemount`.
 start_kernel_keepalive() {
   local sess="${1:-${SESSION_NAME}}"
   local ka_pid_file="${RUNTIME_DIR}/keepalive-${sess}.pid"
   local ka_log_file="${RUNTIME_DIR}/keepalive-${sess}.log"
+  local ka_stop_file="${RUNTIME_DIR}/keepalive-${sess}.stop"
   local colab_bin
   colab_bin="$(command -v colab)"
 
@@ -141,13 +143,27 @@ start_kernel_keepalive() {
     fi
   fi
 
+  rm -f "${ka_stop_file}"
   remote_exec_ssh "${sess}" "rm -f /tmp/.colab_keepalive_stop" >/dev/null 2>&1 || true
   : > "${ka_log_file}"
   # Proxy env vars (HTTP_PROXY/HTTPS_PROXY) are inherited via environment, never passed on argv.
   nohup bash -c '
-    sess="$1"; colab_bin="$2"
+    set -u
+    sess="$1"; colab_bin="$2"; stop_flag="$3"
     export PATH="${HOME}/.local/bin:/opt/homebrew/bin:/usr/local/bin:${PATH}"
-    "${colab_bin}" exec --timeout 0 -s "${sess}" <<'\''PYKA'\''
+    trap "exit 0" TERM INT
+    while [[ ! -f "${stop_flag}" ]]; do
+      sess_out="$("${colab_bin}" sessions 2>&1)"
+      sess_rc=$?
+      if [[ "${sess_rc}" -ne 0 ]]; then
+        sleep 10
+        continue
+      fi
+      if ! printf "%s\n" "${sess_out}" | awk -v target="[${sess}]" '\''$1 == target && index($0, " | ") > 0 {found=1} END {exit !found}'\''; then
+        printf "[%s] Session '\''%s'\'' no longer active on Colab; stopping keepalive.\n" "$(date "+%H:%M:%S")" "${sess}"
+        exit 0
+      fi
+      "${colab_bin}" exec --timeout 0 -s "${sess}" <<'\''PYKA'\'' || true
 import os, time
 stop_file = "/tmp/.colab_keepalive_stop"
 if os.path.exists(stop_file):
@@ -161,7 +177,11 @@ while not os.path.exists(stop_file):
         print(f"ka {int(time.time())}", flush=True)
 print("COLAB_KERNEL_KEEPALIVE_STOPPED", flush=True)
 PYKA
-  ' _ "${sess}" "${colab_bin}" >> "${ka_log_file}" 2>&1 < /dev/null &
+      [[ -f "${stop_flag}" ]] && exit 0
+      printf "[%s] Keepalive stream disconnected; reattaching in 10s...\n" "$(date "+%H:%M:%S")"
+      sleep 10
+    done
+  ' _ "${sess}" "${colab_bin}" "${ka_stop_file}" >> "${ka_log_file}" 2>&1 < /dev/null &
   printf '%s\n' "$!" > "${ka_pid_file}"
   log_info "Started Colab Pro+ kernel keepalive for '${sess}' (PID $(cat "${ka_pid_file}"))."
 }
@@ -170,12 +190,15 @@ PYKA
 stop_kernel_keepalive() {
   local sess="${1:-${SESSION_NAME}}"
   local ka_pid_file="${RUNTIME_DIR}/keepalive-${sess}.pid"
+  local ka_stop_file="${RUNTIME_DIR}/keepalive-${sess}.stop"
   local ctl_sock="/tmp/qwen4-colab-${sess}.ctl"
+  : > "${ka_stop_file}"
   if [[ -S "${ctl_sock}" ]] && ssh -S "${ctl_sock}" -O check root@colab >/dev/null 2>&1; then
     ssh -S "${ctl_sock}" -o LogLevel=ERROR root@colab "touch /tmp/.colab_keepalive_stop" >/dev/null 2>&1 || true
     sleep 6
   fi
   _kill_tracked_pid "${ka_pid_file}" "${sess}" "Colab Pro+ keepalive helper for '${sess}'"
+  rm -f "${ka_stop_file}"
 }
 
 # Stop all tunnels & keepalives tracked by this toolkit (never touches unrelated user colab sessions).

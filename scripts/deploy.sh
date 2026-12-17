@@ -40,12 +40,14 @@ Options:
                              fp8  -> fp8_peak_balanced
                              bf16 -> bf16_heretic_v3
   --profile NAME           Explicit profile from configs/launch_profiles.json:
-                             fp8_throughput_peak   (18.4K tok/s concurrent, B=896, MTP-2)
-                             fp8_throughput_sla    (continuous & long-ctx SLA, 37x lower P5 ITL p99)
-                             fp8_throughput_lowlat (17.5K tok/s low-lat, B=704, MTP-3)
-                             fp8_peak_balanced     (solo/interactive/128K default, Radix ON)
-                             fp8_solo_extreme      (b=1 block_size=10 peak)
-                             bf16_heretic_v3       (full BF16 precision)
+                             fp8_peak_balanced          (1M-ctx Radix ON daily default, Cyber-Frost W=8)
+                             fp8_xhigh_midbatch_mtp4    (xhigh B<=30 zero-cache/lowest-ITL, MTP-3 d=4)
+                             fp8_xhigh_agent_cyberfrost (xhigh B<=30 coding-agent/B=1 peak, Cyber-Frost W=8)
+                             fp8_throughput_peak        (18.4K tok/s concurrent, B=896, MTP-2)
+                             fp8_throughput_sla         (continuous & long-ctx SLA, 37x lower P5 ITL p99)
+                             fp8_throughput_lowlat      (17.5K tok/s low-lat, B=704, MTP-3)
+                             fp8_solo_extreme           (b=1 block_size=10 peak)
+                             bf16_heretic_v3            (full BF16 precision)
   --gpu auto|G4|H100       Target Colab GPU (default: auto -> prefers G4, then H100;
                            rejects & terminates downgraded GPUs automatically)
   -s, --session NAME       Colab session name (default: qwen4-g4)
@@ -437,7 +439,8 @@ if sm < (10, 0):
         _set_flag(flags, '--kv-cache-dtype', 'fp8_e4m3' if sm >= (8, 9) else 'bf16')
     if _get_flag(flags, '--speculative-dflash-lm-head-dtype') == 'nvfp4':
         _set_flag(flags, '--speculative-dflash-lm-head-dtype', 'fp8' if sm >= (8, 9) else 'bf16')
-    if env_map.get('SGLANG_SM120_DRAFT_LM_HEAD_MODE') in ('nvfp4_tc', 'marlin'):
+    env_map['SGLANG_DFLASH_NVFP4_HYBRID'] = '0'
+    if env_map.get('SGLANG_SM120_DRAFT_LM_HEAD_MODE') in ('nvfp4_tc', 'marlin', 'hybrid'):
         if sm >= (8, 9):
             env_map['SGLANG_SM120_DRAFT_LM_HEAD_MODE'] = 'fp8'
         else:
@@ -451,6 +454,7 @@ if sm < (8, 9):
         _set_flag(flags, '--qsa-indexer-dtype', 'bf16')
     if _get_flag(flags, '--speculative-dflash-lm-head-dtype') == 'fp8':
         _set_flag(flags, '--speculative-dflash-lm-head-dtype', 'bf16')
+    env_map['SGLANG_R5_FUSED_SWIGLU_FP8_QUANT'] = '0'
     env_map.pop('SGLANG_SM120_DRAFT_LM_HEAD_MODE', None)
     env_map['SGLANG_DISABLE_SM120_DRAFT_LM_HEAD_NVFP4'] = '1'
 

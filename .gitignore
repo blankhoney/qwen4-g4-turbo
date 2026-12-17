@@ -5,10 +5,15 @@ benchmarks/results/
 benchmarks/experiment_log.json
 experiments_b/*
 !experiments_b/bench_high_batch.py
+experiments_r5/
 optimization/decision.tsv
 optimization/candidates/
 optimization/round3_candidates/
 optimization/round4_candidates/
+optimization/round5_candidates/
+optimization/b30_breakthrough/
+optimization/r5_*
+optimization/R5_*
 optimization/DECISION_ARCHIVE_DRAFT.md
 optimization/generate_decision_archive.py
 optimization/ablation_plan.json

@@ -37,7 +37,7 @@ for draft in sorted(root.glob("pr*/PR_DRAFT.md")):
         raise SystemExit(f"ERROR: Invalid PR title in {draft}: {first!r}")
     print(f"  [TITLE OK] {draft.parent.name}: {first[2:]}")
     count += 1
-assert count == 12, f"Expected 12 PR_DRAFT.md files, found {count}"
+assert count == 14, f"Expected 14 PR_DRAFT.md files, found {count}"
 PY
 
 echo ""

@@ -25,7 +25,7 @@ This path builds SGLang from GitHub and PyPI, compiles the SM120 kernels, and do
 ./scripts/deploy.sh --gpu G4 --profile fp8_throughput_peak
 ```
 
-Pass `--profile <name>` to pick a profile from `configs/launch_profiles.json` (`fp8_throughput_peak` for 18.4K tok/s high-concurrency, `fp8_throughput_sla` for continuous and long-context SLA with 37x lower `ITL p99`, `fp8_throughput_lowlat` for 17.5K low-latency batch, `fp8_peak_balanced` for solo/interactive/128K long-context with Radix ON, `fp8_solo_extreme`, or `bf16_heretic_v3`). The default `--gpu auto` prefers G4 (RTX PRO 6000 Blackwell, at least 90,000 MiB VRAM) and allows H100 (at least 78,000 MiB VRAM). At launch, `deploy.sh` detects the GPU's CUDA compute capability (`SM80` through `SM120`) automatically, keeping the Universal Layer active across all GPUs while skipping SM120-only extras on non-SM120 hardware and adapting KV cache and draft `lm_head` dtypes cleanly. After allocation, `deploy.sh` checks `nvidia-smi` for both GPU model family and minimum VRAM, and terminates any mismatched or downgraded runtime automatically. If installation, launch, or smoke testing fails on a newly allocated session, `deploy.sh` stops that session on exit.
+Pass `--profile <name>` to pick a profile from `configs/launch_profiles.json` (`fp8_peak_balanced` for the upgraded Round 5 `1M`-context Radix-ON daily interactive and coding-agent default with `3.66M` FP4 KV tokens and `Cyber-Frost W=8`, `fp8_xhigh_midbatch_mtp4` for Round 5 `B <= 30` `xhigh` zero-cache reasoning at `3,379 tok/s`, `fp8_xhigh_agent_cyberfrost` for Round 5 `B <= 30` `xhigh` coding and agent workflows at `389.9` `B=1` / `3,909` `B=30` edit, `fp8_throughput_peak` for 18.4K tok/s high-concurrency, `fp8_throughput_sla` for continuous and long-context SLA with 37x lower `ITL p99`, `fp8_throughput_lowlat` for 17.5K low-latency batch, `fp8_solo_extreme`, or `bf16_heretic_v3`). The default `--gpu auto` prefers G4 (RTX PRO 6000 Blackwell, at least 90,000 MiB VRAM) and allows H100 (at least 78,000 MiB VRAM). At launch, `deploy.sh` detects the GPU's CUDA compute capability (`SM80` through `SM120`) automatically, keeping the Universal Layer (Round 3, Round 4, and Round 5 `KL = 0.000000` overlays plus SM89+ `fused_silu_mul_quant_fp8`) active across all compatible GPUs while skipping SM120-only extras on non-SM120 hardware and adapting KV cache and draft `lm_head` dtypes cleanly. After allocation, `deploy.sh` checks `nvidia-smi` for both GPU model family and minimum VRAM, and terminates any mismatched or downgraded runtime automatically. If installation, launch, or smoke testing fails on a newly allocated session, `deploy.sh` stops that session on exit.
 
 ### Fast warm-cache deploy from Google Drive
 
@@ -80,8 +80,8 @@ Stop every active session on the account, clean up untracked `[?]` backend orpha
 
 - `scripts/`: deployment, status, stop, remote `tmux` runner, and Google Drive warm-cache sync scripts.
 - `configs/`: SGLang launch profiles (`launch_profiles.json`), installer (`install_sglang_env.sh`), hook patcher, and tuned SM120 Triton MoE configs.
-- `kernels/`: custom SM120 CUDA and Triton kernels.
-- `patches/`: upstream SGLang PR patches.
+- `kernels/`: SM89+ 0-bit-diff `fused_silu_mul_quant_fp8` and optional SM120-only CUDA and Triton kernels.
+- `patches/`: upstream SGLang PR patches and Universal SM80-SM120 Round 3, Round 4, and Round 5 overlays.
 - `benchmarks/`: streaming latency, logit parity, and quality evaluation scripts.
 - `experiments_b/`: high-concurrency benchmark harness (`bench_high_batch.py`).
 - `optimization/`: GOES evolutionary search framework and SM120 roofline model.
